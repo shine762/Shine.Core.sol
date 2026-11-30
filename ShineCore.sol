@@ -378,7 +378,7 @@ contract ShineCore {
     function getServiceFee(uint8 _program) public view returns (uint256) {
         require(_program >= 1 && _program <= 10, "Invalid program");
         uint256 bnbPrice = getBnbUsdPrice();
-        return (uint256(_program) * 1e26) / bnbPrice;
+        return 1e26 / bnbPrice;
     }
 
     function setBnbPriceConfig(address _feed, uint256 _fallbackPrice8Dec) external {
