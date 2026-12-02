@@ -77,11 +77,12 @@ contract ShineCore {
     }
 
     constructor() {
-        usdtToken = IERC20(0xEC09EBf252cc6d0FE4DaCAF8CeC5F7A66b0aaf12);
         shineToken = IERC20(0xa0399e5D113525d2C435519050A5EFDeE93Cbd94);
         if (block.chainid == 56) {
+            usdtToken = IERC20(0x55d398326f99059fF775485246999027B3197955);
             bnbPriceFeed = AggregatorV3Interface(0x0567F2323251f0Aab15c8dFb1967E4e8A7D42aeE);
-        } else if (block.chainid == 97) {
+        } else {
+            usdtToken = IERC20(0xEC09EBf252cc6d0FE4DaCAF8CeC5F7A66b0aaf12);
             bnbPriceFeed = AggregatorV3Interface(0x2514895c72f50D8bd4B4F9b1110F0D6bD2c97526);
         }
         tradingVault = 0x204e8c521aCa3621DB585829667759433aBb70d3;
@@ -719,21 +720,34 @@ interface IShineCore {
     function claimGlobalDividendFor(address _user) external returns (uint256);
 }
 
+interface IPancakeRouter02 {
+    function swapExactTokensForTokens(
+        uint amountIn,
+        uint amountOutMin,
+        address[] calldata path,
+        address to,
+        uint deadline
+    ) external returns (uint[] memory amounts);
+}
+
 contract ShineVault {
     IERC20 public usdtToken;
     address public coreContract;
     address public botExecutor;
     address public profitSigner;
     address public rootOwner;
+    address public feeWallet;
     uint256 private locked = 1;
     mapping(address => uint256) public claimedTradingProfit;
     mapping(address => uint256) public claimedTeamProfit;
     mapping(address => uint256) public depositedGlobalDivFromUser;
+    mapping(address => bool) public approvedRouters;
 
     event FundsReceived(address indexed sender, uint256 amount);
     event ProfitHarvested(address indexed user, uint256 profitAmount);
     event TradingProfitClaimed(address indexed user, uint256 amount, uint256 totalClaimed);
     event AllRewardsClaimed(address indexed user, uint256 tradingClaimed, uint256 teamClaimed, uint256 globalDivClaimed);
+    event VaultSwapExecuted(address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut, uint256 ownerFee);
 
     modifier onlyAuthorized() {
         require(msg.sender == botExecutor || msg.sender == rootOwner, "Unauthorized");
@@ -753,6 +767,56 @@ contract ShineVault {
         botExecutor = _botExecutor;
         profitSigner = _botExecutor;
         rootOwner = msg.sender;
+        feeWallet = 0x1BCb5a7D8a987eADBe7fE63b4746E51Bb5B01138;
+        if (block.chainid == 56) {
+            approvedRouters[0x10ED43C718714eb63d5aA57B78B54704E256024E] = true;
+        } else if (block.chainid == 97) {
+            approvedRouters[0xD99D1c33F9fC3444f8101754aBC46c52416550D1] = true;
+        }
+    }
+
+    function executeVaultSwap(
+        address _router,
+        address _tokenIn,
+        address _tokenOut,
+        uint256 _amountIn,
+        uint256 _amountOutMin,
+        uint256 _ownerFeeAmount,
+        uint256 _deadline
+    ) external onlyAuthorized nonReentrant {
+        require(approvedRouters[_router], "Router not approved");
+        require(_tokenIn != address(0) && _tokenOut != address(0) && _tokenIn != _tokenOut, "Invalid tokens");
+        require(_amountIn > 0, "Zero amount");
+        require(block.timestamp <= _deadline, "Expired");
+        require(_ownerFeeAmount <= (_amountIn * 5) / 100, "Fee too high");
+        require(IERC20(_tokenIn).balanceOf(address(this)) >= (_amountIn + _ownerFeeAmount), "Insufficient vault balance");
+
+        if (_ownerFeeAmount > 0 && feeWallet != address(0)) {
+            (bool okFee, bytes memory dFee) = _tokenIn.call(abi.encodeWithSelector(IERC20.transfer.selector, feeWallet, _ownerFeeAmount));
+            require(okFee && (dFee.length == 0 || abi.decode(dFee, (bool))), "Fee TF");
+        }
+
+        (bool okReset, bytes memory dReset) = _tokenIn.call(abi.encodeWithSelector(IERC20.approve.selector, _router, 0));
+        require(okReset && (dReset.length == 0 || abi.decode(dReset, (bool))), "AP0");
+        (bool okApp, bytes memory dApp) = _tokenIn.call(abi.encodeWithSelector(IERC20.approve.selector, _router, _amountIn));
+        require(okApp && (dApp.length == 0 || abi.decode(dApp, (bool))), "AP");
+
+        address[] memory path = new address[](2);
+        path[0] = _tokenIn;
+        path[1] = _tokenOut;
+
+        uint256[] memory amounts = IPancakeRouter02(_router).swapExactTokensForTokens(
+            _amountIn,
+            _amountOutMin,
+            path,
+            address(this),
+            _deadline
+        );
+
+        (bool okZero, bytes memory dZero) = _tokenIn.call(abi.encodeWithSelector(IERC20.approve.selector, _router, 0));
+        require(okZero && (dZero.length == 0 || abi.decode(dZero, (bool))), "APZ");
+
+        emit VaultSwapExecuted(_tokenIn, _tokenOut, _amountIn, amounts[amounts.length - 1], _ownerFeeAmount);
     }
 
     function withdrawTradingFunds(uint256 _amount) external onlyAuthorized nonReentrant {
@@ -889,5 +953,17 @@ contract ShineVault {
         require(msg.sender == rootOwner, "Only owner");
         require(_newCore != address(0), "Zero address");
         coreContract = _newCore;
+    }
+
+    function setFeeWallet(address _newFeeWallet) external {
+        require(msg.sender == rootOwner, "Only owner");
+        require(_newFeeWallet != address(0), "Zero address");
+        feeWallet = _newFeeWallet;
+    }
+
+    function setApprovedRouter(address _router, bool _approved) external {
+        require(msg.sender == rootOwner, "Only owner");
+        require(_router != address(0), "Zero address");
+        approvedRouters[_router] = _approved;
     }
 }
