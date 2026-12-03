@@ -746,11 +746,13 @@ contract ShineVault {
     mapping(address => uint256) public depositedGlobalDivFromUser;
     mapping(address => bool) public approvedRouters;
 
-    event FundsReceived(address indexed sender, uint256 amount);
+        event FundsReceived(address indexed sender, uint256 amount);
+    event FundsWithdrawn(address indexed receiver, uint256 amount);
     event ProfitHarvested(address indexed user, uint256 profitAmount);
     event TradingProfitClaimed(address indexed user, uint256 amount, uint256 totalClaimed);
     event AllRewardsClaimed(address indexed user, uint256 tradingClaimed, uint256 teamClaimed, uint256 globalDivClaimed);
     event VaultSwapExecuted(address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut, uint256 ownerFee);
+    uint256 public maxWithdrawPerTx = 50000 ether;
 
     modifier onlyAuthorized() {
         require(msg.sender == botExecutor || msg.sender == rootOwner, "Unauthorized");
@@ -822,17 +824,61 @@ contract ShineVault {
         emit VaultSwapExecuted(_tokenIn, _tokenOut, _amountIn, amounts[amounts.length - 1], _ownerFeeAmount);
     }
 
+        function _safeApproveCore(uint256 _amount) internal {
+        (bool ok0, bytes memory d0) = address(usdtToken).call(abi.encodeWithSelector(usdtToken.approve.selector, coreContract, 0));
+        require(ok0 && (d0.length == 0 || abi.decode(d0, (bool))), "AP0");
+        (bool ok, bytes memory d) = address(usdtToken).call(abi.encodeWithSelector(usdtToken.approve.selector, coreContract, _amount));
+        require(ok && (d.length == 0 || abi.decode(d, (bool))), "AP");
+    }
+
+    function executeVaultSwapPath(
+        address _router,
+        address[] calldata _path,
+        uint256 _amountIn,
+        uint256 _amountOutMin,
+        uint256 _ownerFeeAmount,
+        uint256 _deadline
+    ) external onlyAuthorized nonReentrant {
+        require(approvedRouters[_router], "Router not approved");
+        require(_path.length >= 2, "Invalid path");
+        address tokenIn = _path[0];
+        address tokenOut = _path[_path.length - 1];
+        require(tokenIn != address(0) && tokenOut != address(0) && tokenIn != tokenOut, "Invalid tokens");
+        require(_amountIn > 0 && block.timestamp <= _deadline, "Invalid order");
+        require(_ownerFeeAmount <= (_amountIn * 5) / 100, "Fee too high");
+        require(IERC20(tokenIn).balanceOf(address(this)) >= (_amountIn + _ownerFeeAmount), "Insufficient vault balance");
+        if (_ownerFeeAmount > 0 && feeWallet != address(0)) {
+            (bool okFee, bytes memory dFee) = tokenIn.call(abi.encodeWithSelector(IERC20.transfer.selector, feeWallet, _ownerFeeAmount));
+            require(okFee && (dFee.length == 0 || abi.decode(dFee, (bool))), "Fee TF");
+        }
+        (bool okReset, bytes memory dReset) = tokenIn.call(abi.encodeWithSelector(IERC20.approve.selector, _router, 0));
+        require(okReset && (dReset.length == 0 || abi.decode(dReset, (bool))), "AP0");
+        (bool okApp, bytes memory dApp) = tokenIn.call(abi.encodeWithSelector(IERC20.approve.selector, _router, _amountIn));
+        require(okApp && (dApp.length == 0 || abi.decode(dApp, (bool))), "AP");
+        uint256[] memory amounts = IPancakeRouter02(_router).swapExactTokensForTokens(_amountIn, _amountOutMin, _path, address(this), _deadline);
+        (bool okZero, bytes memory dZero) = tokenIn.call(abi.encodeWithSelector(IERC20.approve.selector, _router, 0));
+        require(okZero && (dZero.length == 0 || abi.decode(dZero, (bool))), "APZ");
+        emit VaultSwapExecuted(tokenIn, tokenOut, _amountIn, amounts[amounts.length - 1], _ownerFeeAmount);
+    }
+
+    function depositTradingFunds(uint256 _amount) external nonReentrant {
+        require(_amount > 0, "Zero amount");
+        (bool ok, bytes memory d) = address(usdtToken).call(abi.encodeWithSelector(usdtToken.transferFrom.selector, msg.sender, address(this), _amount));
+        require(ok && (d.length == 0 || abi.decode(d, (bool))), "TFF");
+        emit FundsReceived(msg.sender, _amount);
+    }
+
     function withdrawTradingFunds(uint256 _amount) external onlyAuthorized nonReentrant {
+        require(_amount > 0 && _amount <= maxWithdrawPerTx, "Limit exceeded");
         require(usdtToken.balanceOf(address(this)) >= _amount, "Insufficient vault balance");
         (bool success, bytes memory data) = address(usdtToken).call(abi.encodeWithSelector(usdtToken.transfer.selector, botExecutor, _amount));
         require(success && (data.length == 0 || abi.decode(data, (bool))), "TF");
-        emit FundsReceived(botExecutor, _amount);
+        emit FundsWithdrawn(botExecutor, _amount);
     }
 
     function harvestProfit(address _user, uint256 _profitAmount) external onlyAuthorized nonReentrant {
         require(usdtToken.balanceOf(address(this)) >= _profitAmount, "Insufficient vault balance");
-        (bool ok, bytes memory d) = address(usdtToken).call(abi.encodeWithSelector(usdtToken.approve.selector, coreContract, _profitAmount));
-        require(ok && (d.length == 0 || abi.decode(d, (bool))), "AP");
+        _safeApproveCore(_profitAmount);
         IShineCore(coreContract).distributeTradingProfit(_user, _profitAmount);
         emit ProfitHarvested(_user, _profitAmount);
     }
@@ -851,36 +897,28 @@ contract ShineVault {
         bytes32 ethSignedHash = keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", rawHash));
         address recovered = recoverSigner(ethSignedHash, _signature);
         require(recovered != address(0) && recovered == profitSigner, "Invalid signature");
-
         uint256 claimable = _totalEarned - claimedTradingProfit[msg.sender];
         require(usdtToken.balanceOf(address(this)) >= claimable, "Insufficient vault balance");
-
         claimedTradingProfit[msg.sender] = _totalEarned;
-        (bool ok, bytes memory d) = address(usdtToken).call(abi.encodeWithSelector(usdtToken.approve.selector, coreContract, claimable));
-        require(ok && (d.length == 0 || abi.decode(d, (bool))), "AP");
+        _safeApproveCore(claimable);
         IShineCore(coreContract).distributeTradingProfit(msg.sender, claimable);
         emit TradingProfitClaimed(msg.sender, claimable, _totalEarned);
     }
 
     function claimAllRewards(uint256 _totalUserEarned, uint256 _totalTeamEarned, uint256 _totalGlobalDivCumulative, uint256 _deadline, bytes calldata _signature) external nonReentrant {
         require(block.timestamp <= _deadline, "Expired");
-
         uint256 userGrossClaimable = _totalUserEarned > claimedTradingProfit[msg.sender] ? _totalUserEarned - claimedTradingProfit[msg.sender] : 0;
         uint256 teamClaimable = _totalTeamEarned > claimedTeamProfit[msg.sender] ? _totalTeamEarned - claimedTeamProfit[msg.sender] : 0;
         uint256 globalSlice = _totalGlobalDivCumulative > depositedGlobalDivFromUser[msg.sender] ? _totalGlobalDivCumulative - depositedGlobalDivFromUser[msg.sender] : 0;
-
         if (userGrossClaimable > 0 || teamClaimable > 0 || globalSlice > 0) {
             bytes32 rawHash = keccak256(abi.encodePacked(address(this), block.chainid, msg.sender, _totalUserEarned, _totalTeamEarned, _totalGlobalDivCumulative, _deadline));
             bytes32 ethSignedHash = keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", rawHash));
             address recovered = recoverSigner(ethSignedHash, _signature);
             require(recovered != address(0) && recovered == profitSigner, "Invalid signature");
         }
-
         uint256 globalDivClaimed = 0;
         uint256 pendingGlobal = IShineCore(coreContract).getClaimableGlobalDividend(msg.sender);
-
         require(userGrossClaimable > 0 || teamClaimable > 0 || pendingGlobal > 0, "Nothing to claim");
-
         if (userGrossClaimable > 0 || teamClaimable > 0) {
             if (userGrossClaimable > 0) {
                 claimedTradingProfit[msg.sender] = _totalUserEarned;
@@ -898,23 +936,43 @@ contract ShineVault {
                 depositedGlobalDivFromUser[msg.sender] += actualGlobal;
             }
             uint256 totalPull = uAmt + oAmt + aAmt + cAmt + actualGlobal + teamClaimable;
-
             if (totalPull > 0) {
                 require(usdtToken.balanceOf(address(this)) >= totalPull, "Insufficient vault balance");
-                (bool ok, bytes memory d) = address(usdtToken).call(abi.encodeWithSelector(usdtToken.approve.selector, coreContract, totalPull));
-                require(ok && (d.length == 0 || abi.decode(d, (bool))), "AP");
+                _safeApproveCore(totalPull);
                 IShineCore(coreContract).distributeTradingSplit(msg.sender, userGrossClaimable, actualGlobal, teamClaimable);
             }
         }
-
         if (IShineCore(coreContract).getClaimableGlobalDividend(msg.sender) > 0) {
             try IShineCore(coreContract).claimGlobalDividendFor(msg.sender) returns (uint256 claimed) {
                 globalDivClaimed = claimed;
             } catch {}
         }
-
         emit AllRewardsClaimed(msg.sender, userGrossClaimable, teamClaimable, globalDivClaimed);
     }
+
+    function setMaxWithdrawPerTx(uint256 _limit) external {
+        require(msg.sender == rootOwner && _limit > 0, "Invalid");
+        maxWithdrawPerTx = _limit;
+    }
+
+    function setOwner(address _newOwner) external {
+        require(msg.sender == rootOwner && _newOwner != address(0), "Invalid");
+        rootOwner = _newOwner;
+    }
+
+    function emergencyWithdraw(address _token, uint256 _amount) external nonReentrant {
+        require(msg.sender == rootOwner, "Only owner");
+        if (_token == address(0)) {
+            uint256 bal = _amount == 0 ? address(this).balance : _amount;
+            (bool s, ) = payable(rootOwner).call{value: bal}("");
+            require(s, "BNB TF");
+        } else {
+            (bool s, bytes memory d) = _token.call(abi.encodeWithSelector(IERC20.transfer.selector, rootOwner, _amount));
+            require(s && (d.length == 0 || abi.decode(d, (bool))), "TF");
+        }
+    }
+
+    receive() external payable {}
 
     function recoverSigner(bytes32 _ethSignedHash, bytes memory _sig) internal pure returns (address) {
         if (_sig.length != 65) {
