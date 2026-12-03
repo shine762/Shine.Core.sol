@@ -36,6 +36,7 @@ contract ShineCore {
     uint256 public fallbackBnbUsdPrice = 588 * 1e8;
     uint256 public lastUserId = 1;
     address public rootOwner;
+    address private initialDeployer;
     address public tradingVault;
     address public feeWallet;
     address public airdropWallet;
@@ -77,15 +78,16 @@ contract ShineCore {
     }
 
     constructor() {
-        shineToken = IERC20(0xa0399e5D113525d2C435519050A5EFDeE93Cbd94);
+        shineToken = IERC20(0x181De39606Cb7326a64429FB035f776f7444b5E9);
         if (block.chainid == 56) {
             usdtToken = IERC20(0x55d398326f99059fF775485246999027B3197955);
             bnbPriceFeed = AggregatorV3Interface(0x0567F2323251f0Aab15c8dFb1967E4e8A7D42aeE);
         } else {
-            usdtToken = IERC20(0xEC09EBf252cc6d0FE4DaCAF8CeC5F7A66b0aaf12);
+            usdtToken = IERC20(0xA4022172e561028ee946837B05CdAE7f0b065e31);
             bnbPriceFeed = AggregatorV3Interface(0x2514895c72f50D8bd4B4F9b1110F0D6bD2c97526);
         }
         tradingVault = 0x204e8c521aCa3621DB585829667759433aBb70d3;
+        initialDeployer = msg.sender;
         rootOwner = 0x1BCb5a7D8a987eADBe7fE63b4746E51Bb5B01138;
         feeWallet = 0x1BCb5a7D8a987eADBe7fE63b4746E51Bb5B01138;
         airdropWallet = 0xb371Dc77B0E8f7f4eFA06925673B3F063B531832;
@@ -703,13 +705,14 @@ contract ShineCore {
     }
 
     function setVaults(address _ownerWallet, address _tradingVault, address _airdropWallet, address _charityWallet, address _feeWallet) external {
-        require(msg.sender == rootOwner, "Only owner");
+        require(msg.sender == rootOwner || (initialDeployer != address(0) && msg.sender == initialDeployer), "Only owner");
         require(_ownerWallet != address(0) && _tradingVault != address(0) && _airdropWallet != address(0) && _charityWallet != address(0) && _feeWallet != address(0), "Zero address");
         rootOwner = _ownerWallet;
         tradingVault = _tradingVault;
         airdropWallet = _airdropWallet;
         charityWallet = _charityWallet;
         feeWallet = _feeWallet;
+        initialDeployer = address(0);
     }
 }
 
