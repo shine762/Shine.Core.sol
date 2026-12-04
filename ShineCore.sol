@@ -1,6126 +1,972 @@
-import asyncio
-import json
-import uuid
-import os
-import random
-import time
-from datetime import datetime, timezone, timedelta
-import aiohttp
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
-from fastapi.middleware.cors import CORSMiddleware
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
 
-import threading
-
-NETWORK_MODE = os.environ.get("NETWORK_MODE", "TESTNET").upper().strip()
-IS_MAINNET = (NETWORK_MODE == "MAINNET")
-MULTICALL3_ADDRESS = "0xcA11bde05977b3631167028862bE2a173976CA11"
-DEFAULT_RPC_URL = "https://bsc-dataseed.binance.org/" if IS_MAINNET else "https://bsc-testnet-rpc.publicnode.com"
-DEFAULT_USDT_ADDR = "0x55d398326f99059fF775485246999027B3197955" if IS_MAINNET else "0xA4022172e561028ee946837B05CdAE7f0b065e31"
-DEFAULT_ROUTER_ADDR = "0x10ED43C718714eb63d5aA57B78B54704E256024E" if IS_MAINNET else "0xD99D1c33F9fC3444f8101754aBC46c52416550D1"
-DEFAULT_WBNB_ADDR = "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c" if IS_MAINNET else "0xae13d989daC2f0dEbFf460aC112a837C89BAa7cd"
-DEFAULT_TARGET_TOKEN = "0x570A5D26f7765Ecb712C0924E4De545B89fD43dF" if IS_MAINNET else DEFAULT_WBNB_ADDR
-BSCSCAN_BASE = "https://bscscan.com" if IS_MAINNET else "https://testnet.bscscan.com"
-tx_nonce_lock = threading.Lock()
-
-try:
-    from web3 import Web3
-    BSC_RPC_URL = os.environ.get("BSC_RPC_URL", DEFAULT_RPC_URL)
-    w3_deploy = Web3(Web3.HTTPProvider(BSC_RPC_URL, request_kwargs={"timeout": 15}))
-    try:
-        from web3.middleware import ExtraDataToPOAMiddleware
-        w3_deploy.middleware_onion.inject(ExtraDataToPOAMiddleware, layer=0)
-    except Exception:
-        from web3.middleware import geth_poa_middleware
-        w3_deploy.middleware_onion.inject(geth_poa_middleware, layer=0)
-    w3_deploy.eth.account.enable_unaudited_hdwallet_features()
-except Exception:
-    w3_deploy = None
-
-app = FastAPI()
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-SUPABASE_URL = "https://awlaziaxapoixbhiqcpq.supabase.co"
-SUPABASE_KEY = "sb_publishable_PgY6nJ0OeM4OIoJS3GVG8A_MZb--nVp"
-SUPABASE_HEADERS = {
-    "apikey": SUPABASE_KEY,
-    "Authorization": f"Bearer {SUPABASE_KEY}",
-    "Content-Type": "application/json",
-    "Prefer": "resolution=merge-duplicates"
+interface IERC20 {
+    function transferFrom(address sender, address recipient, uint256 amount) external returns (bool);
+    function transfer(address recipient, uint256 amount) external returns (bool);
+    function balanceOf(address account) external view returns (uint256);
+    function approve(address spender, uint256 amount) external returns (bool);
 }
 
-class UltraQuantSpotBot:
-    def __init__(self):
-        self.is_paused = False
-        self.live_price = 0.0
-        self.usdt_balance = 0.0
-        self.sol_balance = 0.0
-        self.invested_amount = 0.0
-        self.avg_entry_price = 0.0
-        self.ts_high = 0.0
-        self.ts_low = 0.0
-        self.ts_stage = "1.0%"
-        self.tb_active = False
-        self.tb_lowest_price = 0.0
-        self.tb_stage = "IDLE"
-        self.active_phase = 1
-        self.active_round = 1
-        self.sub_trade_count = 0
-        self.max_sub_trades = 24
-        self.round_trades_done = {r: 0 for r in range(1, 11)}
-        self.realized_pnl = 0.0
-        self.win_trade_counter = 0
-        self.upline_9of10_pool = 0.0
-        self.global_div_1of10_pool = 0.0
-        self.cooldown_remaining = 0
-        self.active_positions = []
-        self.trades_history = []
-        self.spot_trades_history = []
-        self.micro_trades_history = []
-        self.killer2_trades_history = []
-        self.killer3_trades_history = []
-        self.hyper_trades_history = []
-        self.singularity_trades_history = []
-        self.scalp_trades_history = []
-        self.manual_trades_history = []
-        self.price_history = []
-        self.latest_signal = {"action": "HOLD", "price": 0.0, "text": "Scanning market for high-probability signals..."}
-        self.macro_vault_sol = 0.0
-        self.macro_vault_invested = 0.0
-        self.wallet_usdt_map = {}
-        self.wallet_manual_pnl = {}
-        self.wallet_manual_balance = {}
-        self.whale_orderflow_ratio = 50.0
-        self.whale_sentiment = "NEUTRAL"
-        self.whale_boost_multiplier = 1.0
-        self.whale_dump_alert = False
-        self.cvd_net_volume = 0.0
-        self.whale_fast_ratio = 50.0
-        self.whale_fast_cvd = 0.0
-        self.quant_prices = []
-        self.quant_last_sample_ts = 0.0
-        self.quant_rsi = 50.0
-        self.quant_trend = "NEUTRAL"
-        self.quant_dip_mult = 1.0
-        self.quant_size_mult = 1.0
-        self.quant_trail_mult = 1.0
-        self.orderbook_bid_ratio = 50.0
-        self.http_session = None
-        self.last_db_sync_ts = 0.0
-        self.taker_fee_pct = 0.001
-        self.dex_actual_fee_pct = 0.0005
-        self.owner_fee_pool = 0.0
-        self.owner_shine_fee_pool = 0.0
-        self.owner_profit_5pct_pool = 0.0
-        self.airdrop_5pct_pool = 0.0
-        self.charity_5pct_pool = 0.0
-        self.commodity_last_tick_ts = 0.0
-        self.commodity_products = [
-            {"id": "PROD_1", "name": "Shine HD Glow Cream", "basePrice": 10.0, "currentPrice": 10.0, "change24h": 0.0, "high24h": 10.0, "low24h": 10.0, "volume": 1420},
-            {"id": "PROD_2", "name": "Shine HD Glow Lotion", "basePrice": 10.0, "currentPrice": 10.0, "change24h": 0.0, "high24h": 10.0, "low24h": 10.0, "volume": 980},
-            {"id": "PROD_3", "name": "Shine Face Wash", "basePrice": 10.0, "currentPrice": 10.0, "change24h": 0.0, "high24h": 10.0, "low24h": 10.0, "volume": 2150},
-            {"id": "PROD_4", "name": "Shine Serum", "basePrice": 10.0, "currentPrice": 10.0, "change24h": 0.0, "high24h": 10.0, "low24h": 10.0, "volume": 1840},
-            {"id": "PROD_5", "name": "Shine Glycerin", "basePrice": 5.0, "currentPrice": 5.0, "change24h": 0.0, "high24h": 5.0, "low24h": 5.0, "volume": 3200},
-            {"id": "PROD_6", "name": "Shine Vaseline", "basePrice": 5.0, "currentPrice": 5.0, "change24h": 0.0, "high24h": 5.0, "low24h": 5.0, "volume": 4100},
-            {"id": "PROD_7", "name": "Shine Hair Oil", "basePrice": 20.0, "currentPrice": 20.0, "change24h": 0.0, "high24h": 20.0, "low24h": 20.0, "volume": 870},
-            {"id": "PROD_8", "name": "Shine Silky Shampoo", "basePrice": 25.0, "currentPrice": 25.0, "change24h": 0.0, "high24h": 25.0, "low24h": 25.0, "volume": 1250},
-            {"id": "PROD_9", "name": "Shine Skin Polish", "basePrice": 50.0, "currentPrice": 50.0, "change24h": 0.0, "high24h": 50.0, "low24h": 50.0, "volume": 640},
-            {"id": "PROD_10", "name": "Shine Facial Kit", "basePrice": 100.0, "currentPrice": 100.0, "change24h": 0.0, "high24h": 100.0, "low24h": 100.0, "volume": 520}
-        ]
-        self.min_net_profit_usdt = 0.001
-        self.network_mode = NETWORK_MODE
-        self.solana_dex_mode = os.environ.get("DEX_MODE", f"PANCAKESWAP_BSC_{NETWORK_MODE}")
-        self.dex_execution_mode = os.environ.get("DEX_EXECUTION_MODE", "VAULT_ONCHAIN").upper().strip()
-        self.dex_slippage_bps = int(os.environ.get("DEX_SLIPPAGE_BPS", "150"))
-        self.contract_deploy_iso = os.environ.get("CONTRACT_DEPLOY_ISO", "2026-12-03T08:40:00Z")
-        self.bsc_usdt_address = os.environ.get("BSC_USDT_ADDRESS", DEFAULT_USDT_ADDR)
-        self.bsc_wbnb_address = os.environ.get("BSC_WBNB_ADDRESS", DEFAULT_WBNB_ADDR)
-        self.bsc_target_token = os.environ.get("BSC_TARGET_TOKEN", DEFAULT_TARGET_TOKEN)
-        self.shine_vault_address = os.environ.get("SHINE_VAULT_ADDRESS", "0x34bF65eFD420182dE41AE9E0213e53Aebe5F8ABB")
-        self.shine_core_address = os.environ.get("SHINE_CORE_ADDRESS", "0xDD23c849915d01844099fDAcF85ab365Dbbe960b")
-        self.shine_token_address = os.environ.get("SHINE_TOKEN_ADDRESS", "0x68b721ca5860A8d45e2B3522Ef6967479D7c6A7E")
-        self.root_owner_address = os.environ.get("ROOT_OWNER_ADDRESS", "0x1bcb5a7d8a987eadbe7fe63b4746e51bb5b01138").lower()
-        self.bsc_pancake_router = os.environ.get("BSC_PANCAKE_ROUTER", DEFAULT_ROUTER_ADDR)
-        self.cached_onchain_members = {"total_users": 0, "wallets": set(), "upline_map": {}, "last_id": 0}
-        self.last_dex_tx_hash = ""
-        self.last_dex_error = ""
-        self.is_render_primary = bool(os.environ.get("RENDER") or os.environ.get("RENDER_EXTERNAL_URL"))
-        self.is_standby_backup = (not self.is_render_primary)
-        self.render_miss_count = 0
-        self.home_last_ref_price = 0.0
-        self.grid_top = 250.0
-        self.airdrop_positions = []
-        self.charity_positions = []
-        self.airdrop_tb_active = False
-        self.airdrop_tb_lowest = 0.0
-        self.airdrop_last_ref_price = 0.0
-        self.charity_tb_active = False
-        self.charity_tb_lowest = 0.0
-        self.charity_last_ref_price = 0.0
-        self.round_allocations = {
-            1: 0.02, 2: 0.04, 3: 0.06, 4: 0.08, 5: 0.10,
-            6: 0.20, 7: 0.25, 8: 0.25, 9: 0.0, 10: 0.0
+interface AggregatorV3Interface {
+    function latestRoundData() external view returns (uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound);
+}
+
+contract ShineCore {
+    struct Matrix {
+        address currentReferrer;
+        address[] referrals;
+        uint256 reinvestCount;
+        bool blocked;
+    }
+
+    struct User {
+        uint256 id;
+        address upline;
+        uint256 partnersCount;
+        uint256 joinDate;
+        bool isRegistered;
+        mapping(uint8 => mapping(uint8 => bool)) activeLevels;
+        mapping(uint8 => mapping(uint8 => Matrix)) matrices;
+    }
+
+    IERC20 public usdtToken;
+    IERC20 public shineToken;
+    AggregatorV3Interface public bnbPriceFeed;
+    uint256 public fallbackBnbUsdPrice = 588 * 1e8;
+    uint256 public lastUserId = 1;
+    address public rootOwner;
+    address private initialDeployer;
+    address public tradingVault;
+    address public feeWallet;
+    address public airdropWallet;
+    address public charityWallet;
+    address public familySpotWallet;
+    address public allahWallet;
+    address public friendsWallet;
+    address public appMaintenanceWallet;
+    uint256 private locked = 1;
+
+    mapping(address => User) public users;
+    mapping(uint256 => address) public idToAddress;
+    uint256 public globalDividendPool;
+    uint256 public accDividendPerC8Share;
+    uint256 public totalC8ActiveShares;
+    mapping(address => uint256) public userC8Shares;
+    mapping(address => uint256) public userC8RewardDebt;
+    mapping(address => uint256) public userC8Pending;
+    mapping(address => bool) public globalDivShareGranted;
+    mapping(address => mapping(uint8 => mapping(uint8 => address[]))) private uplineTeamHolders;
+    mapping(address => mapping(uint8 => mapping(uint8 => uint256))) public teamQueueCursor;
+    mapping(address => mapping(uint8 => mapping(uint8 => uint256))) public a7EarnedCount;
+
+    event Registration(address indexed user, address indexed upline, uint256 userId);
+    event Upgrade(address indexed user, uint8 program, uint8 level);
+    event NewUserPlace(address indexed user, address indexed referrer, uint8 program, uint8 level, uint8 place);
+    event Reinvest(address indexed user, address indexed currentReferrer, address indexed caller, uint8 program, uint8 level);
+    event MissedProfit(address indexed receiver, address indexed fromUser, uint8 program, uint8 level, uint256 amount);
+    event Distribution(address indexed user, uint256 tradingAmt, uint256 ownerAmt, uint256 up1, uint256 up2, uint256 up3);
+    event ProfitDistributed(address indexed user, uint256 userAmt, uint256 uplineAmt, uint256 ownerAmt, uint256 airdropAmt, uint256 charityAmt);
+    event AutoBotCompounded(address indexed user, uint8 program, uint8 level, uint256 amount);
+    event GlobalPoolDeposited(address indexed fromUser, uint8 program, uint8 level, uint256 amount);
+    event GlobalDividendClaimed(address indexed user, uint256 amount);
+    modifier nonReentrant() {
+        require(locked == 1, "Reentrancy");
+        locked = 2;
+        _;
+        locked = 1;
+    }
+
+    constructor() {
+        shineToken = IERC20(0x181De39606Cb7326a64429FB035f776f7444b5E9);
+        if (block.chainid == 56) {
+            usdtToken = IERC20(0x55d398326f99059fF775485246999027B3197955);
+            bnbPriceFeed = AggregatorV3Interface(0x0567F2323251f0Aab15c8dFb1967E4e8A7D42aeE);
+        } else {
+            usdtToken = IERC20(0xA4022172e561028ee946837B05CdAE7f0b065e31);
+            bnbPriceFeed = AggregatorV3Interface(0x2514895c72f50D8bd4B4F9b1110F0D6bD2c97526);
         }
-        self.home_pool_users = 1
-        self.home_round_spent = {r: 0.0 for r in range(1, 11)}
-        self.home_round_borrowed = {r: 0.0 for r in range(1, 11)}
-        self.macro_profit_vault = 0.0
-        self.hyper_pool_active = True
-        self.hyper_pool_users = 1
-        self.hyper_pool_balance = 0.0
-        self.hyper_user_investment = 0.0
-        self.hyper_trade_size = 10.0
-        self.hyper_positions = []
-        self.hyper_round_trades_done = {r: 0 for r in range(1, 11)}
-        self.hyper_round_spent = {r: 0.0 for r in range(1, 11)}
-        self.hyper_round_borrowed = {r: 0.0 for r in range(1, 11)}
-        self.hyper_macro_profit_vault = 0.0
-        self.singularity_macro_profit_vault = 0.0
-        self.hyper_tb_active = False
-        self.hyper_tb_lowest = 0.0
-        self.hyper_last_ref_price = 0.0
-        self.hyper_realized_pnl = 0.0
-        self.hyper_total_trades = 0
-        self.micro_pool_users = 1
-        self.micro_positions = []
-        self.micro_round_trades_done = {r: 0 for r in range(1, 11)}
-        self.micro_round_spent = {r: 0.0 for r in range(1, 11)}
-        self.micro_round_borrowed = {r: 0.0 for r in range(1, 11)}
-        self.micro_macro_profit_vault = 0.0
-        self.micro_tb_active = False
-        self.micro_tb_lowest = 0.0
-        self.micro_last_ref_price = 0.0
-        self.micro_realized_pnl = 0.0
-        self.micro_total_trades = 0
-        self.killer2_pool_users = 1
-        self.killer2_positions = []
-        self.killer2_round_trades_done = {r: 0 for r in range(1, 11)}
-        self.killer2_round_spent = {r: 0.0 for r in range(1, 11)}
-        self.killer2_round_borrowed = {r: 0.0 for r in range(1, 11)}
-        self.killer2_macro_profit_vault = 0.0
-        self.killer2_tb_active = False
-        self.killer2_tb_lowest = 0.0
-        self.killer2_last_ref_price = 0.0
-        self.killer2_realized_pnl = 0.0
-        self.killer2_total_trades = 0
-        self.killer3_pool_users = 1
-        self.killer3_positions = []
-        self.killer3_round_trades_done = {r: 0 for r in range(1, 11)}
-        self.killer3_round_spent = {r: 0.0 for r in range(1, 11)}
-        self.killer3_round_borrowed = {r: 0.0 for r in range(1, 11)}
-        self.killer3_macro_profit_vault = 0.0
-        self.killer3_tb_active = False
-        self.killer3_tb_lowest = 0.0
-        self.killer3_last_ref_price = 0.0
-        self.killer3_realized_pnl = 0.0
-        self.killer3_total_trades = 0
-        
-        self.connected_wallet_address = ""
-        self.wallet_onchain_usdt = 0.0
-        self.manual_test_balance = 0.0
-        self.manual_realized_pnl = 0.0
-        self.wallet_active_positions = []
-        self.wallet_open_orders = []
-        self.auto_loops = []
-        self.spot_realized_pnl = 0.0
-        self.db_loaded = False
-        self.total_user_capital = 0.0
-        self.singularity_active = True
-        self.singularity_users = 1
-        self.singularity_pool_balance = 0.0
-        self.singularity_user_investment = 0.0
-        self.singularity_positions = []
-        self.singularity_round_trades_done = {r: 0 for r in range(1, 11)}
-        self.singularity_realized_pnl = 0.0
-        self.singularity_total_trades = 0
-        self.singularity_macro_sol = 0.0
-        self.singularity_macro_invested = 0.0
-        self.singularity_round_spent = {r: 0.0 for r in range(1, 11)}
-        self.singularity_round_borrowed = {r: 0.0 for r in range(1, 11)}
-        self.singularity_tb_active = False
-        self.singularity_tb_lowest = 0.0
-        self.singularity_last_ref_price = 0.0
-        self.owner_real_capital = 0.0
-        
+        tradingVault = 0x204e8c521aCa3621DB585829667759433aBb70d3;
+        initialDeployer = msg.sender;
+        rootOwner = 0x1BCb5a7D8a987eADBe7fE63b4746E51Bb5B01138;
+        feeWallet = 0x1BCb5a7D8a987eADBe7fE63b4746E51Bb5B01138;
+        airdropWallet = 0xb371Dc77B0E8f7f4eFA06925673B3F063B531832;
+        charityWallet = 0x546c521EF3d3E5a9fDCB9F1F50981FCb7B6AD0E9;
+        familySpotWallet = 0xed1f0A849f5A72C25FF6d630B0850B4De251d2BD;
+        allahWallet = 0x5FFDD79e70416c3A71517210Adf263249C1e0b3A;
+        friendsWallet = 0xCaE30c09C59812FEb179CD422b292F56fB000Ef7;
+        appMaintenanceWallet = 0x9d5e9FE5F0506Ed7141D8c814BE9b051AAC90c7c;
 
-    def verify_user_slot_onchain(self, wallet_addr, prog_code="V1", level_num=1):
-        if not w3_deploy or not wallet_addr or not Web3.is_address(wallet_addr):
-            return False
-        prog_map = {"V1": 1, "Q2": 2, "T3": 3, "S4": 4, "G5": 5, "N6": 6, "A7": 7, "C8": 8, "S9": 9, "K10": 10}
-        p_idx = prog_map.get(str(prog_code).upper(), 1)
-        l_idx = max(0, int(level_num) - 1)
-        abi = [{"inputs": [{"internalType": "address", "name": "_user", "type": "address"}, {"internalType": "uint8", "name": "_program", "type": "uint8"}, {"internalType": "uint8", "name": "_level", "type": "uint8"}], "name": "isUserLevelActive", "outputs": [{"internalType": "bool", "name": "", "type": "bool"}], "stateMutability": "view", "type": "function"}]
-        contract = w3_deploy.eth.contract(address=Web3.to_checksum_address(self.shine_core_address), abi=abi)
-        u_cs = Web3.to_checksum_address(wallet_addr)
-        for attempt in range(3):
-            try:
-                if bool(contract.functions.isUserLevelActive(u_cs, p_idx, l_idx).call()):
-                    return True
-            except Exception:
-                pass
-            if attempt < 2:
-                time.sleep(1.5)
-        return False
+        User storage root = users[rootOwner];
+        root.id = 1;
+        root.upline = address(0);
+        root.isRegistered = true;
+        root.joinDate = block.timestamp;
+        idToAddress[1] = rootOwner;
 
-    def fetch_wallet_usdt_balance(self, wallet_addr):
-        if not w3_deploy or not wallet_addr or not Web3.is_address(wallet_addr):
-            return 0.0
-        try:
-            erc20_abi = [
-                {"inputs": [{"internalType": "address", "name": "account", "type": "address"}], "name": "balanceOf", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
-                {"inputs": [], "name": "decimals", "outputs": [{"internalType": "uint8", "name": "", "type": "uint8"}], "stateMutability": "view", "type": "function"}
-            ]
-            usdt_c = w3_deploy.eth.contract(address=Web3.to_checksum_address(self.bsc_usdt_address), abi=erc20_abi)
-            raw_bal = usdt_c.functions.balanceOf(Web3.to_checksum_address(wallet_addr)).call()
-            try:
-                dec = int(usdt_c.functions.decimals().call())
-            except Exception:
-                dec = 18
-            return round(float(raw_bal) / (10 ** dec), 2)
-        except Exception:
-            return self.wallet_onchain_usdt
-
-    def recalc_manual_balance(self, wallet_addr=""):
-        target_w = str(wallet_addr or self.connected_wallet_address or "").lower().strip()
-        if not target_w:
-            self.manual_test_balance = 0.0
-            return
-        base_usdt = float(self.wallet_usdt_map.get(target_w, 0.0))
-        w_pnl = float(self.wallet_manual_pnl.get(target_w, 0.0))
-        w_pos_inv = sum(float(p.get("invested", 0.0)) for p in self.wallet_active_positions if str(p.get("wallet") or "").lower() == target_w)
-        w_ord_inv = sum(float(o.get("invested", o.get("amount", 0.0))) for o in self.wallet_open_orders if o.get("side") == "BUY" and str(o.get("wallet") or "").lower() == target_w)
-        copy_locked_inv = sum(float(s.get("totalCapital", s.get("invested", 0.0))) for s in getattr(self, "copy_subscribers", []) if str(s.get("wallet") or "").lower() == target_w)
-        atl_locked_inv = sum(float(a.get("usdtAmount", 0.0)) for a in self.auto_loops if str(a.get("wallet") or "").lower() == target_w)
-        calc_bal = max(0.0, round(base_usdt + w_pnl - w_pos_inv - w_ord_inv - copy_locked_inv - atl_locked_inv, 2))
-        self.wallet_manual_balance[target_w] = calc_bal
-        if target_w == str(self.connected_wallet_address or "").lower().strip():
-            self.manual_test_balance = calc_bal
-
-    async def get_http_session(self):
-        if self.http_session is None or self.http_session.closed:
-            connector = aiohttp.TCPConnector(limit=30, keepalive_timeout=60)
-            timeout = aiohttp.ClientTimeout(total=10)
-            self.http_session = aiohttp.ClientSession(headers=SUPABASE_HEADERS, connector=connector, timeout=timeout)
-        return self.http_session
-
-    def recalc_bot_usdt_balance(self):
-        scalp_active_cost = (
-            sum(float(p.get("invested", 0.0)) for p in self.micro_positions)
-            + sum(float(p.get("invested", 0.0)) for p in self.killer2_positions)
-            + sum(float(p.get("invested", 0.0)) for p in self.killer3_positions)
-            + sum(float(p.get("invested", 0.0)) for p in self.hyper_positions)
-            + sum(float(p.get("invested", 0.0)) for p in self.singularity_positions)
-        )
-        reg_active_cost = sum(float(p.get("invested", 0.0)) for p in self.active_positions if not p.get("isMacro", False))
-        total_active_cost = reg_active_cost + scalp_active_cost + self.macro_vault_invested
-        self.usdt_balance = max(0.0, round(self.total_user_capital + self.realized_pnl - total_active_cost, 2))
-        self.hyper_pool_balance = self.usdt_balance
-        self.singularity_pool_balance = self.usdt_balance
-
-    def _execute_vault_swap_sync(self, is_buy, amount_in_human, owner_fee_human=0.0):
-        if self.dex_execution_mode != "VAULT_ONCHAIN":
-            return {"status": "SIMULATED", "txHash": ""}
-        if not w3_deploy or not BOT_EXECUTOR_KEY:
-            return {"status": "SKIPPED_NO_KEY", "txHash": ""}
-        try:
-            acct = w3_deploy.eth.account.from_key(BOT_EXECUTOR_KEY)
-            vault_cs = Web3.to_checksum_address(self.shine_vault_address)
-            router_cs = Web3.to_checksum_address(self.bsc_pancake_router)
-            usdt_cs = Web3.to_checksum_address(self.bsc_usdt_address)
-            target_cs = Web3.to_checksum_address(self.bsc_target_token)
-            token_in = usdt_cs if is_buy else target_cs
-            token_out = target_cs if is_buy else usdt_cs
-            if token_in.lower() == token_out.lower():
-                return {"status": "SKIPPED_SAME_TOKEN", "txHash": ""}
-            erc20_abi = [
-                {"inputs": [], "name": "decimals", "outputs": [{"internalType": "uint8", "name": "", "type": "uint8"}], "stateMutability": "view", "type": "function"},
-                {"inputs": [{"internalType": "address", "name": "account", "type": "address"}], "name": "balanceOf", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}
-            ]
-            router_abi = [
-                {"inputs": [{"internalType": "uint256", "name": "amountIn", "type": "uint256"}, {"internalType": "address[]", "name": "path", "type": "address[]"}], "name": "getAmountsOut", "outputs": [{"internalType": "uint256[]", "name": "amounts", "type": "uint256[]"}], "stateMutability": "view", "type": "function"}
-            ]
-            vault_abi = [
-                {"inputs": [{"internalType": "address", "name": "_router", "type": "address"}, {"internalType": "address", "name": "_tokenIn", "type": "address"}, {"internalType": "address", "name": "_tokenOut", "type": "address"}, {"internalType": "uint256", "name": "_amountIn", "type": "uint256"}, {"internalType": "uint256", "name": "_amountOutMin", "type": "uint256"}, {"internalType": "uint256", "name": "_ownerFeeAmount", "type": "uint256"}, {"internalType": "uint256", "name": "_deadline", "type": "uint256"}], "name": "executeVaultSwap", "outputs": [], "stateMutability": "nonpayable", "type": "function"}
-            ]
-            in_contract = w3_deploy.eth.contract(address=token_in, abi=erc20_abi)
-            try:
-                in_dec = int(in_contract.functions.decimals().call())
-            except Exception:
-                in_dec = 18
-            amount_in_wei = int(float(amount_in_human) * (10 ** in_dec))
-            owner_fee_wei = int(float(owner_fee_human) * (10 ** in_dec)) if (is_buy and owner_fee_human > 0) else 0
-            if amount_in_wei <= 0:
-                return {"status": "SKIPPED_ZERO", "txHash": ""}
-            vault_bal_wei = int(in_contract.functions.balanceOf(vault_cs).call())
-            if vault_bal_wei < (amount_in_wei + owner_fee_wei):
-                if vault_bal_wei <= owner_fee_wei:
-                    return {"status": "INSUFFICIENT_VAULT_BAL", "txHash": ""}
-                amount_in_wei = vault_bal_wei - owner_fee_wei
-            router_c = w3_deploy.eth.contract(address=router_cs, abi=router_abi)
-            amounts = router_c.functions.getAmountsOut(amount_in_wei, [token_in, token_out]).call()
-            min_out_wei = max(1, int(amounts[-1] * (10000 - self.dex_slippage_bps) // 10000))
-            vault_c = w3_deploy.eth.contract(address=vault_cs, abi=vault_abi)
-            deadline = int(time.time()) + 180
-            with tx_nonce_lock:
-                nonce = w3_deploy.eth.get_transaction_count(acct.address, "pending")
-                gas_price = max(w3_deploy.eth.gas_price, w3_deploy.to_wei("3", "gwei"))
-                tx = vault_c.functions.executeVaultSwap(
-                    router_cs, token_in, token_out, amount_in_wei, min_out_wei, owner_fee_wei, deadline
-                ).build_transaction({
-                    "from": acct.address,
-                    "nonce": nonce,
-                    "gas": 380000,
-                    "gasPrice": gas_price,
-                    "chainId": w3_deploy.eth.chain_id
-                })
-                tx_hash, receipt = send_signed_tx(tx, BOT_EXECUTOR_KEY)
-            if int(getattr(receipt, "status", 0)) == 1:
-                self.last_dex_tx_hash = tx_hash
-                self.last_dex_error = ""
-                return {"status": "CONFIRMED", "txHash": tx_hash}
-            self.last_dex_error = f"Reverted: {tx_hash}"
-            return {"status": "REVERTED", "txHash": tx_hash}
-        except Exception as exc:
-            self.last_dex_error = str(exc)[:180]
-            return {"status": "ERROR", "error": self.last_dex_error}
-
-    async def dispatch_dex_swap(self, is_buy, amount_in_human, owner_fee_human=0.0):
-        return await asyncio.to_thread(self._execute_vault_swap_sync, is_buy, amount_in_human, owner_fee_human)
-
-    async def db_save_global_div_state(self):
-        try:
-            session = await self.get_http_session()
-            state_row = {
-                "id": "GLOBAL_DIV_STATE",
-                "round": 0,
-                "sub_trade": int(self.win_trade_counter),
-                "label": json.dumps({
-                    "owner": round(self.owner_profit_5pct_pool, 6),
-                    "airdrop": round(self.airdrop_5pct_pool, 6),
-                    "charity": round(self.charity_5pct_pool, 6),
-                    "shineFee": round(self.owner_shine_fee_pool, 6),
-                    "ownerFeePool": round(self.owner_fee_pool, 6)
-                }),
-                "entry_price": round(self.upline_9of10_pool, 6),
-                "sol_amount": 0.0,
-                "invested": round(self.global_div_1of10_pool, 6),
-                "is_macro": False,
-                "target_price": 0.0
+        for (uint8 p = 1; p <= 10; p++) {
+            for (uint8 l = 0; l < 12; l++) {
+                users[rootOwner].activeLevels[p][l] = true;
             }
-            for _ in range(3):
-                try:
-                    async with session.post(f"{SUPABASE_URL}/rest/v1/active_positions?on_conflict=id", json=state_row) as resp:
-                        if resp.status in (200, 201, 204):
-                            break
-                except Exception:
-                    pass
-                await asyncio.sleep(0.5)
-        except Exception:
-            pass
-
-    async def db_save_ref_prices(self):
-        try:
-            session = await self.get_http_session()
-            ref_row = {
-                "id": "REF_PRICE_STATE",
-                "round": 0,
-                "sub_trade": 0,
-                "label": json.dumps({
-                    "home": round(self.home_last_ref_price, 2),
-                    "micro": round(self.micro_last_ref_price, 2),
-                    "k2": round(self.killer2_last_ref_price, 2),
-                    "k3": round(self.killer3_last_ref_price, 2),
-                    "hyper": round(self.hyper_last_ref_price, 2),
-                    "sng": round(self.singularity_last_ref_price, 2)
-                }),
-                "entry_price": 0.0,
-                "sol_amount": 0.0,
-                "invested": 0.0,
-                "is_macro": False,
-                "target_price": 0.0
-            }
-            await session.post(f"{SUPABASE_URL}/rest/v1/active_positions?on_conflict=id", json=ref_row)
-        except Exception:
-            pass
-
-    def apply_profit_split(self, gross_profit):
-        if gross_profit <= 0:
-            return round(gross_profit, 4)
-        user_profit = round(gross_profit * 0.80, 4)
-        five_pct = round(gross_profit * 0.05, 6)
-        self.owner_profit_5pct_pool = round(self.owner_profit_5pct_pool + five_pct, 6)
-        self.airdrop_5pct_pool = round(self.airdrop_5pct_pool + five_pct, 6)
-        self.charity_5pct_pool = round(self.charity_5pct_pool + five_pct, 6)
-        self.win_trade_counter += 1
-        if self.win_trade_counter % 10 == 0:
-            self.global_div_1of10_pool = round(self.global_div_1of10_pool + five_pct, 6)
-        else:
-            self.upline_9of10_pool = round(self.upline_9of10_pool + five_pct, 6)
-        asyncio.create_task(self.db_save_global_div_state())
-        return user_profit
-
-    def sync_portfolio_totals(self):
-        reg_pos = [p for p in self.active_positions if not p.get("isMacro", False)]
-        all_pos = reg_pos + self.micro_positions + self.killer2_positions + self.killer3_positions + self.hyper_positions + self.singularity_positions
-        self.sol_balance = round(sum(float(p.get("solAmount", 0.0)) for p in all_pos), 4)
-        self.invested_amount = round(sum(float(p.get("invested", 0.0)) for p in all_pos), 2)
-        self.avg_entry_price = round(self.invested_amount / self.sol_balance, 2) if self.sol_balance > 0 else 0.0
-
-    def execute_showcase_buy(self, cur_rnd, trade_amt, borrowed_donor=0, is_macro=False, bot_tag="HM"):
-        cur_p = float(self.live_price)
-        if cur_p <= 0 or trade_amt < 8.0 or self.showcase_usdt < trade_amt:
-            return
-        fee = trade_amt * self.taker_fee_pct
-        sol_qty = (trade_amt - fee) / cur_p
-        self.showcase_usdt = round(self.showcase_usdt - trade_amt, 2)
-        p_id = f"ID1_{bot_tag}_" + str(uuid.uuid4())[:6]
-        if is_macro:
-            lbl = "ID1 R8 HOLD VAULT"
-            self.showcase_macro_sol = round(self.showcase_macro_sol + sol_qty, 4)
-            self.showcase_macro_invested = round(self.showcase_macro_invested + trade_amt, 2)
-            m_entry = self.showcase_macro_invested / self.showcase_macro_sol if self.showcase_macro_sol > 0 else cur_p
-            self.showcase_macro_target = round(max(200.0, m_entry * 2.0), 2)
-            t_price = self.showcase_macro_target
-        elif borrowed_donor > 0:
-            lbl = f"ID1 {bot_tag} R{cur_rnd} (LOAN R{borrowed_donor} #{len(self.showcase_positions) + 1})"
-            t_price = round(cur_p + 0.30, 2)
-        else:
-            lbl = f"ID1 {bot_tag} R{cur_rnd} (#{len(self.showcase_positions) + 1})"
-            t_price = round(cur_p + 0.30, 2)
-        pos = {
-            "id": p_id,
-            "round": cur_rnd,
-            "subTrade": len(self.showcase_positions) + 1,
-            "label": lbl,
-            "entryPrice": round(cur_p, 2),
-            "solAmount": round(sol_qty, 4),
-            "invested": round(trade_amt, 2),
-            "isMacro": is_macro,
-            "borrowedFrom": borrowed_donor,
-            "targetPrice": t_price,
-            "ts_high": round(cur_p, 2),
-            "ts_low": 0.0,
-            "timestamp": datetime.now(timezone.utc).isoformat()
         }
-        self.showcase_positions.append(pos)
-        t_rec = {
-            "orderId": p_id + "_B",
-            "side": "BUY",
-            "price": round(cur_p, 2),
-            "solAmount": round(sol_qty, 4),
-            "fee": round(fee, 4),
-            "profit": 0.0,
-            "round": cur_rnd,
-            "execType": "ID1_SHOWCASE_ENTRY",
-            "timestamp": datetime.now(timezone.utc).isoformat()
+        addC8Share(rootOwner);
+    }
+
+    function safeTransfer(IERC20 token, address to, uint256 value) internal {
+        (bool success, bytes memory data) = address(token).call(abi.encodeWithSelector(token.transfer.selector, to, value));
+        require(success && (data.length == 0 || abi.decode(data, (bool))), "TF");
+    }
+
+    function safeTransferFrom(IERC20 token, address from, address to, uint256 value) internal {
+        (bool success, bytes memory data) = address(token).call(abi.encodeWithSelector(token.transferFrom.selector, from, to, value));
+        require(success && (data.length == 0 || abi.decode(data, (bool))), "TFF");
+    }
+
+    function distributeOwnerUsdt(uint256 _amount) internal {
+        if (_amount == 0) {
+            return;
         }
-        self.showcase_trades_history.insert(0, t_rec)
-        self.showcase_trades_history = self.showcase_trades_history[:200]
-        self.showcase_ts_high = round(cur_p, 2)
-        self.showcase_ts_low = 0.0
-        asyncio.create_task(self.db_save_buy(pos, t_rec))
-        asyncio.create_task(self.db_save_showcase_state())
+        uint256 famAmt = (_amount * 1) / 100;
+        uint256 allahAmt = (_amount * 1) / 100;
+        uint256 friendsAmt = (_amount * 1) / 100;
+        uint256 appAmt = (_amount * 2) / 100;
+        uint256 ownerRem = _amount - famAmt - allahAmt - friendsAmt - appAmt;
 
-    def execute_showcase_sell(self, pos, force=False):
-        cur_p = float(self.live_price)
-        if cur_p <= 0:
-            return
-        sol_amt = float(pos["solAmount"])
-        inv = float(pos["invested"])
-        gross = sol_amt * cur_p
-        fee = gross * self.taker_fee_pct
-        net_ret = gross - fee
-        profit = round(net_ret - inv, 4)
-        if not force and profit < max(0.005, round(inv * 0.0005, 4)):
-            return
-        r_num = pos.get("round", 1)
-        b_donor = pos.get("borrowedFrom", 0)
-        if b_donor > 0:
-            self.showcase_round_spent[b_donor] = max(0.0, round(self.showcase_round_spent.get(b_donor, 0.0) - inv, 2))
-            self.showcase_round_borrowed[r_num] = max(0.0, round(self.showcase_round_borrowed.get(r_num, 0.0) - inv, 2))
-        else:
-            self.showcase_round_spent[r_num] = max(0.0, round(self.showcase_round_spent.get(r_num, 0.0) - inv, 2))
-        if pos.get("isMacro", False):
-            self.showcase_macro_sol = max(0.0, round(self.showcase_macro_sol - sol_amt, 4))
-            self.showcase_macro_invested = max(0.0, round(self.showcase_macro_invested - inv, 2))
-        self.showcase_usdt = round(self.showcase_usdt + net_ret, 2)
-        self.showcase_realized_pnl = round(self.showcase_realized_pnl + profit, 4)
-        if profit >= 0:
-            self.showcase_wins += 1
-        if pos in self.showcase_positions:
-            self.showcase_positions.remove(pos)
-        t_rec = {
-            "orderId": pos["id"] + "_S",
-            "side": "SELL",
-            "price": round(cur_p, 2),
-            "solAmount": round(sol_amt, 4),
-            "fee": round(fee, 4),
-            "profit": profit,
-            "realizedPnl": profit,
-            "round": r_num,
-            "execType": "ID1_SHOWCASE_EXIT",
-            "timestamp": datetime.now(timezone.utc).isoformat()
+        if (famAmt > 0) {
+            safeTransfer(usdtToken, familySpotWallet, famAmt);
         }
-        self.showcase_trades_history.insert(0, t_rec)
-        self.showcase_trades_history = self.showcase_trades_history[:200]
-        asyncio.create_task(self.db_save_sell_individual(pos["id"], t_rec))
-        asyncio.create_task(self.db_save_showcase_state())
-
-    def run_showcase_tick(self):
-        if self.owner_real_capital > 0 or self.live_price <= 0 or not getattr(self, "db_loaded", False):
-            return
-        cur_p = float(self.live_price)
-        self.sync_phase_and_round()
-        cur_rnd = self.active_round
-        if cur_rnd in [9, 10]:
-            return
-        if not hasattr(self, "showcase_tb_state"):
-            self.showcase_tb_state = {}
-
-        for r_chk in [8, 7, 6, 5]:
-            r_top = self.get_round_top_price(r_chk)
-            if cur_p >= (r_top - 1.0) or cur_rnd < r_chk:
-                for p in list(self.showcase_positions):
-                    if p.get("round") == r_chk and p.get("borrowedFrom", 0) > 0:
-                        inv_val = float(p["invested"])
-                        est_p = round((float(p["solAmount"]) * cur_p * (1.0 - self.taker_fee_pct)) - inv_val, 4)
-                        if est_p >= max(0.005, round(inv_val * 0.0005, 4)):
-                            self.execute_showcase_sell(p)
-
-        elig_pct = self.get_round_eligible_pct(cur_rnd)
-        trade_amt = round(max(100.0, (self.showcase_capital * elig_pct) / 24.0), 2)
-        bot_configs = [
-            ("K1", 0.20, 0.0005, [(0.0100, 0.0018), (0.0065, 0.0012), (0.0038, 0.0008)], 1.0026),
-            ("HM", 0.30, 0.0008, [(0.0140, 0.0022), (0.0090, 0.0015), (0.0050, 0.0010)], 1.0030),
-            ("K2", 0.30, 0.0008, [(0.0145, 0.0022), (0.0090, 0.0015), (0.0050, 0.0010)], 1.0032),
-            ("K3", 0.60, 0.0012, [(0.0210, 0.0030), (0.0135, 0.0022), (0.0075, 0.0015)], 1.0045),
-            ("HY", 0.90, 0.0015, [(0.0250, 0.0035), (0.0165, 0.0025), (0.0095, 0.0018)], 1.0055),
-            ("SN", 1.20, 0.0020, [(0.0300, 0.0038), (0.0200, 0.0028), (0.0115, 0.0020)], 1.0065),
-        ]
-
-        for b_tag, dip_usd, bounce_pct, ts_rules, floor_mult in bot_configs:
-            b_positions = [p for p in self.showcase_positions if not p.get("isMacro", False) and str(p.get("id", "")).startswith(f"ID1_{b_tag}_")]
-            if len(b_positions) == 0:
-                if self.showcase_usdt >= trade_amt:
-                    allowed, b_donor = self.allocate_round_budget(self.showcase_round_spent, self.showcase_round_borrowed, cur_rnd, trade_amt, self.showcase_capital)
-                    if allowed:
-                        self.execute_showcase_buy(cur_rnd, trade_amt, borrowed_donor=b_donor, is_macro=False, bot_tag=b_tag)
-                continue
-
-            for pos in list(b_positions):
-                ent = float(pos["entryPrice"])
-                if cur_p > ent:
-                    if cur_p > float(pos.get("ts_high", ent)):
-                        pos["ts_high"] = round(cur_p, 2)
-                    peak = float(pos["ts_high"])
-                    gain_pct = (peak - ent) / ent
-                    pb_pct = 0.0
-                    t_mult = getattr(self, "quant_trail_mult", 1.0)
-                    for g_req, pb_val in ts_rules:
-                        if gain_pct >= g_req:
-                            pb_pct = pb_val * t_mult
-                            break
-                    if pb_pct > 0.0:
-                        stop_lvl = max(round(ent * floor_mult, 2), round(peak * (1.0 - pb_pct), 2))
-                        if stop_lvl > float(pos.get("ts_low", 0.0)):
-                            pos["ts_low"] = stop_lvl
-                            self.showcase_ts_high = peak
-                            self.showcase_ts_low = stop_lvl
-                        if cur_p <= pos["ts_low"]:
-                            self.execute_showcase_sell(pos)
-                            break
-
-            b_positions = [p for p in self.showcase_positions if not p.get("isMacro", False) and str(p.get("id", "")).startswith(f"ID1_{b_tag}_")]
-            if not b_positions:
-                continue
-            tb = self.showcase_tb_state.setdefault(b_tag, {"active": False, "lowest": 0.0})
-            last_ent = min(float(p["entryPrice"]) for p in b_positions)
-            eff_dip = round((dip_usd * (1.5 if self.whale_dump_alert else 1.0)) * getattr(self, "quant_dip_mult", 1.0), 3)
-            if (last_ent - cur_p) >= eff_dip and len(b_positions) < 4 and self.showcase_usdt >= trade_amt:
-                if not tb["active"]:
-                    tb["active"] = True
-                    tb["lowest"] = cur_p
-                else:
-                    if cur_p < tb["lowest"]:
-                        tb["lowest"] = cur_p
-                    if cur_p >= (tb["lowest"] * (1.0 + bounce_pct)):
-                        tb["active"] = False
-                        tb["lowest"] = 0.0
-                        allowed, b_donor = self.allocate_round_budget(self.showcase_round_spent, self.showcase_round_borrowed, cur_rnd, trade_amt, self.showcase_capital)
-                        if allowed:
-                            self.execute_showcase_buy(cur_rnd, trade_amt, borrowed_donor=b_donor, is_macro=False, bot_tag=b_tag)
-            else:
-                tb["active"] = False
-
-    def get_showcase_state(self):
-        s_sol = sum(float(p.get("solAmount", 0.0)) for p in self.showcase_positions)
-        s_inv = sum(float(p.get("invested", 0.0)) for p in self.showcase_positions)
-        s_avg = round(s_inv / s_sol, 2) if s_sol > 0 else 0.0
-        s_unreal = round((s_sol * self.live_price) - s_inv, 2) if s_sol > 0 and self.live_price > 0 else 0.0
-        s_pct = round((s_unreal / s_inv) * 100.0, 2) if s_inv > 0 else 0.0
-        return {
-            "mode": "REAL" if self.owner_real_capital > 0 else "SHOWCASE",
-            "totalCapital": round(self.showcase_usdt + s_inv, 2),
-            "usdtBalance": round(self.showcase_usdt, 2),
-            "solBalance": round(s_sol, 4),
-            "investedAmount": round(s_inv, 2),
-            "avgEntryPrice": s_avg,
-            "pnl": s_unreal,
-            "pnlPct": s_pct,
-            "realizedPnl": round(self.showcase_realized_pnl, 4),
-            "totalTrades": int(self.showcase_wins),
-            "macroSol": round(self.showcase_macro_sol, 4),
-            "macroInvested": round(self.showcase_macro_invested, 2),
-            "tsHigh": round(self.showcase_ts_high, 2),
-            "tsLow": round(self.showcase_ts_low, 2),
-            "activePositions": self.showcase_positions,
-            "tradesHistory": self.showcase_trades_history
+        if (allahAmt > 0) {
+            safeTransfer(usdtToken, allahWallet, allahAmt);
         }
-
-        def get_active_bot_count(self, capital=None):
-        cap = capital if capital is not None else self.total_user_capital
-        if cap >= 400.0:
-            return 6
-        if cap >= 300.0:
-            return 5
-        if cap >= 80.0:
-            return 4
-        if cap >= 48.0:
-            return 3
-        if cap >= 24.0:
-            return 2
-        return 1
-
-    def get_min_order_size(self, capital=None):
-        cap = capital if capital is not None else self.total_user_capital
-        if cap < 300.0:
-            return 8.0
-        return round(max(8.0, cap / 36.0), 2)
-
-    def get_round_eligible_pct(self, round_num):
-        elig_map = {1: 0.12, 2: 0.15, 3: 0.20, 4: 0.28, 5: 0.40, 6: 0.60, 7: 0.80, 8: 1.00}
-        return elig_map.get(round_num, 0.0)
-
-    def get_bot_slot_allocation(self, bot_key, capital=None):
-        cap = capital if capital is not None else self.total_user_capital
-        if cap < 24.0:
-            weights = {"HOME": 1, "MICRO": 0, "KILLER2": 0, "KILLER3": 0, "HYPER": 0, "SINGULARITY": 0}
-        elif cap < 48.0:
-            weights = {"HOME": 2, "MICRO": 1, "KILLER2": 0, "KILLER3": 0, "HYPER": 0, "SINGULARITY": 0}
-        elif cap < 80.0:
-            weights = {"HOME": 2, "MICRO": 2, "KILLER2": 2, "KILLER3": 0, "HYPER": 0, "SINGULARITY": 0}
-        elif cap < 300.0:
-            weights = {"HOME": 3, "MICRO": 3, "KILLER2": 2, "KILLER3": 2, "HYPER": 0, "SINGULARITY": 0}
-        elif cap < 400.0:
-            weights = {"HOME": 6, "MICRO": 6, "KILLER2": 4, "KILLER3": 4, "HYPER": 4, "SINGULARITY": 0}
-        else:
-            weights = {"HOME": 5, "MICRO": 5, "KILLER2": 4, "KILLER3": 4, "HYPER": 3, "SINGULARITY": 3}
-        total_slots = max(1, sum(weights.values()))
-        bot_slots = min(24, weights.get(bot_key, 1))
-        min_ord = self.get_min_order_size(cap)
-        trade_size = round(max(min_ord, cap / max(10, total_slots)), 2)
-        bot_fund = round(trade_size * bot_slots, 2)
-        return {"slots": bot_slots, "size": trade_size, "bot_fund": bot_fund}
-
-    def get_tier_config(self, capital=None):
-        cap = capital if capital is not None else self.total_user_capital
-        cur_r = getattr(self, "active_round", 1)
-        active_bots = self.get_active_bot_count(cap)
-        min_ord = self.get_min_order_size(cap)
-        total_slots = 1 if cap < 24.0 else (3 if cap < 48.0 else (6 if cap < 80.0 else (10 if cap < 200.0 else (20 if cap < 300.0 else 24))))
-        size_mult = getattr(self, "quant_size_mult", 1.0)
-        base_sz = max(min_ord, round(cap / max(10, total_slots), 2))
-        trade_size = round(max(min_ord, base_sz * (size_mult if cap >= 240.0 else 1.0)), 2)
-        bot_total_fund = round(cap / active_bots, 2)
-        slots_per_bot = min(24, max(1, int(bot_total_fund // trade_size)))
-        elig_pct = self.get_round_eligible_pct(cur_r)
-        round_total_fund = round(cap * elig_pct, 2)
-        return {"slots": slots_per_bot, "size": trade_size, "net_fund": round_total_fund, "bot_fund": bot_total_fund}
-
-    def check_and_trigger_fund_tiers(self):
-        if self.is_paused or self.live_price <= 0 or self.whale_dump_alert:
-            return
-        fund = self.total_user_capital
-        min_ord = self.get_min_order_size(fund)
-        if fund >= 8.0 and len(self.active_positions) == 0 and self.home_last_ref_price <= 0 and self.usdt_balance >= min_ord:
-            self.execute_buy(is_sub_trade=False)
-        if fund >= 24.0 and len(self.micro_positions) == 0 and self.micro_last_ref_price <= 0 and self.usdt_balance >= min_ord:
-            self.execute_micro_buy()
-        if fund >= 48.0 and len(self.killer2_positions) == 0 and self.killer2_last_ref_price <= 0 and self.usdt_balance >= min_ord:
-            self.execute_killer2_buy()
-        if fund >= 80.0 and len(self.killer3_positions) == 0 and self.killer3_last_ref_price <= 0 and self.usdt_balance >= min_ord:
-            self.execute_killer3_buy()
-        if fund >= 300.0 and len(self.hyper_positions) == 0 and self.hyper_last_ref_price <= 0 and self.usdt_balance >= min_ord:
-            self.execute_hyper_buy()
-        if fund >= 400.0 and len(self.singularity_positions) == 0 and self.singularity_last_ref_price <= 0 and self.usdt_balance >= min_ord:
-            self.execute_singularity_buy()
-
-    def fetch_onchain_registered_members(self):
-        cache = self.cached_onchain_members
-        if not w3_deploy or not Web3.is_address(self.shine_core_address):
-            return cache
-        try:
-            core_abi = [
-                {"inputs": [], "name": "lastUserId", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"},
-                {"inputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "name": "idToAddress", "outputs": [{"internalType": "address", "name": "", "type": "address"}], "stateMutability": "view", "type": "function"},
-                {"inputs": [{"internalType": "address", "name": "", "type": "address"}], "name": "users", "outputs": [{"internalType": "uint256", "name": "id", "type": "uint256"}, {"internalType": "address", "name": "upline", "type": "address"}, {"internalType": "uint256", "name": "partnersCount", "type": "uint256"}, {"internalType": "uint256", "name": "joinDate", "type": "uint256"}, {"internalType": "bool", "name": "isRegistered", "type": "bool"}], "stateMutability": "view", "type": "function"}
-            ]
-            mc_abi = [
-                {"inputs": [{"components": [{"internalType": "address", "name": "target", "type": "address"}, {"internalType": "bool", "name": "allowFailure", "type": "bool"}, {"internalType": "bytes", "name": "callData", "type": "bytes"}], "internalType": "struct Multicall3.Call3[]", "name": "calls", "type": "tuple[]"}], "name": "aggregate3", "outputs": [{"components": [{"internalType": "bool", "name": "success", "type": "bool"}, {"internalType": "bytes", "name": "returnData", "type": "bytes"}], "internalType": "struct Multicall3.Result[]", "name": "returnData", "type": "tuple[]"}], "stateMutability": "payable", "type": "function"}
-            ]
-            core_cs = Web3.to_checksum_address(self.shine_core_address)
-            core = w3_deploy.eth.contract(address=core_cs, abi=core_abi)
-            mc = w3_deploy.eth.contract(address=Web3.to_checksum_address(MULTICALL3_ADDRESS), abi=mc_abi)
-            last_id = int(core.functions.lastUserId().call())
-            cache["total_users"] = max(1, last_id)
-            start_uid = max(1, int(cache.get("last_id", 0)) + 1)
-            if last_id >= start_uid:
-                new_addrs = []
-                for chunk_start in range(start_uid, last_id + 1, 200):
-                    chunk_end = min(last_id + 1, chunk_start + 200)
-                    calls = [(core_cs, True, core.encode_abi("idToAddress", [uid])) for uid in range(chunk_start, chunk_end)]
-                    res_list = mc.functions.aggregate3(calls).call()
-                    for ok, raw_bytes in res_list:
-                        if ok and len(raw_bytes) >= 32:
-                            addr = ("0x" + raw_bytes[-20:].hex()).lower()
-                            if addr != "0x0000000000000000000000000000000000000000":
-                                cache["wallets"].add(addr)
-                                new_addrs.append(addr)
-                for chunk_start in range(0, len(new_addrs), 200):
-                    sub_addrs = new_addrs[chunk_start:chunk_start + 200]
-                    u_calls = [(core_cs, True, core.encode_abi("users", [Web3.to_checksum_address(a)])) for a in sub_addrs]
-                    u_res = mc.functions.aggregate3(u_calls).call()
-                    for addr, (ok, raw_bytes) in zip(sub_addrs, u_res):
-                        if ok and len(raw_bytes) >= 64:
-                            up_addr = ("0x" + raw_bytes[44:64].hex()).lower()
-                            if up_addr != "0x0000000000000000000000000000000000000000":
-                                cache["upline_map"][addr] = up_addr
-                cache["last_id"] = last_id
-        except Exception:
-            pass
-        return cache
-
-    async def fetch_real_vault_capital_from_slots(self, session):
-        root_owner_lower = self.root_owner_address
-        cutoff_prefix = str(self.contract_deploy_iso or "2026-12-01T04:00:00")[:19]
-        try:
-            onchain_info = await asyncio.to_thread(self.fetch_onchain_registered_members)
-            if int(onchain_info.get("total_users", 0)) > 0:
-                cnt = int(onchain_info["total_users"])
-                self.home_pool_users = cnt
-                self.micro_pool_users = cnt
-                self.killer2_pool_users = cnt
-                self.killer3_pool_users = cnt
-                self.hyper_pool_users = cnt
-                self.singularity_users = cnt
-            onchain_wallets = onchain_info.get("wallets") or set()
-            async with session.get(f"{SUPABASE_URL}/rest/v1/user_activated_slots?select=wallet_address,program,level,cost,activated_at") as s_resp:
-                if s_resp.status == 200:
-                    slot_rows = await s_resp.json()
-                    if isinstance(slot_rows, list):
-                        unique_slots = {}
-                        for s in slot_rows:
-                            w_addr = str(s.get("wallet_address") or "").lower().strip()
-                            if not w_addr or w_addr == root_owner_lower:
-                                continue
-                            act_at = str(s.get("activated_at") or "")
-                            if act_at and act_at[:19] < cutoff_prefix:
-                                continue
-                            if onchain_wallets and w_addr not in onchain_wallets:
-                                continue
-                            s_key = f"{w_addr}_{s.get('program')}_{s.get('level')}"
-                            unique_slots[s_key] = float(s.get("cost") or 0.0)
-                        total_slot_cost = sum(unique_slots.values())
-                        return round(total_slot_cost * 0.80, 2)
-        except Exception:
-            pass
-        return None
-
-    async def load_from_database(self):
-        regular_pos = []
-        try:
-            async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
-                real_slots_cap = await self.fetch_real_vault_capital_from_slots(session)
-                async with session.get(f"{SUPABASE_URL}/rest/v1/bot_state?id=eq.1") as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        if data and len(data) > 0:
-                            row = data[0]
-                            self.realized_pnl = float(row.get("realized_pnl", 0.0))
-                            if "spot_realized_pnl" in row and row.get("spot_realized_pnl") is not None:
-                                self.spot_realized_pnl = float(row.get("spot_realized_pnl"))
-                            saved_cap = float(row.get("total_user_capital") or 0.0) if "total_user_capital" in row and row.get("total_user_capital") is not None else 0.0
-                            if real_slots_cap is not None:
-                                if saved_cap > real_slots_cap:
-                                    self.owner_real_capital = round(saved_cap - real_slots_cap, 2)
-                                self.total_user_capital = round(real_slots_cap + self.owner_real_capital, 2)
-                            elif saved_cap > 0.0:
-                                self.total_user_capital = saved_cap
-                            if "wallet_balance" in row and row.get("wallet_balance") is not None:
-                                self.manual_test_balance = float(row.get("wallet_balance"))
-                            if "manual_realized_pnl" in row and row.get("manual_realized_pnl") is not None:
-                                self.manual_realized_pnl = float(row.get("manual_realized_pnl"))
-                            if "micro_realized_pnl" in row and row.get("micro_realized_pnl") is not None:
-                                self.micro_realized_pnl = float(row.get("micro_realized_pnl"))
-                            if "killer2_realized_pnl" in row and row.get("killer2_realized_pnl") is not None:
-                                self.killer2_realized_pnl = float(row.get("killer2_realized_pnl"))
-                            if "killer3_realized_pnl" in row and row.get("killer3_realized_pnl") is not None:
-                                self.killer3_realized_pnl = float(row.get("killer3_realized_pnl"))
-                            if "hyper_realized_pnl" in row and row.get("hyper_realized_pnl") is not None:
-                                self.hyper_realized_pnl = float(row.get("hyper_realized_pnl"))
-                            if "singularity_realized_pnl" in row and row.get("singularity_realized_pnl") is not None:
-                                self.singularity_realized_pnl = float(row.get("singularity_realized_pnl"))
-
-                async with session.get(f"{SUPABASE_URL}/rest/v1/active_positions?order=created_at.asc") as resp:
-                    if resp.status == 200:
-                        pos_data = await resp.json()
-                        if isinstance(pos_data, list):
-                            loaded_positions = []
-                            self.hyper_positions = []
-                            self.micro_positions = []
-                            self.killer2_positions = []
-                            self.killer3_positions = []
-                            self.singularity_positions = []
-                            self.airdrop_positions = []
-                            self.charity_positions = []
-                            self.hyper_round_spent = {r: 0.0 for r in range(1, 11)}
-                            self.hyper_round_borrowed = {r: 0.0 for r in range(1, 11)}
-                            self.micro_round_spent = {r: 0.0 for r in range(1, 11)}
-                            self.micro_round_borrowed = {r: 0.0 for r in range(1, 11)}
-                            self.killer2_round_spent = {r: 0.0 for r in range(1, 11)}
-                            self.killer2_round_borrowed = {r: 0.0 for r in range(1, 11)}
-                            self.killer3_round_spent = {r: 0.0 for r in range(1, 11)}
-                            self.killer3_round_borrowed = {r: 0.0 for r in range(1, 11)}
-                            self.singularity_round_spent = {r: 0.0 for r in range(1, 11)}
-                            self.singularity_round_borrowed = {r: 0.0 for r in range(1, 11)}
-                            self.wallet_active_positions = []
-                            self.wallet_open_orders = []
-                            self.auto_loops = []
-
-                            pos_data.sort(key=lambda x: 0 if str(x.get("id", "")).startswith("BOT_") else 1)
-                            for p in pos_data:
-                                p_id = str(p.get("id", ""))
-                                lbl_raw = str(p.get("label") or "")
-                                parsed_donor = 0
-                                if "LOAN R" in lbl_raw:
-                                    try:
-                                        parsed_donor = int(lbl_raw.split("LOAN R")[1].split()[0].strip())
-                                    except Exception:
-                                        parsed_donor = 0
-                                pos_obj = {
-                                    "id": p_id,
-                                    "round": int(p.get("round") or 1),
-                                    "subTrade": int(p.get("sub_trade") or 1),
-                                    "label": lbl_raw,
-                                    "entryPrice": float(p.get("entry_price") or 0.0),
-                                    "solAmount": float(p.get("sol_amount") or 0.0),
-                                    "invested": float(p.get("invested") or 0.0),
-                                    "isMacro": bool(p.get("is_macro") or False),
-                                    "borrowedFrom": parsed_donor,
-                                    "targetPrice": float(p.get("target_price") or 0.0),
-                                    "ts_high": float(p.get("entry_price") or 0.0),
-                                    "timestamp": p.get("created_at") or datetime.now(timezone.utc).isoformat()
-                                }
-
-                                if p_id == "ID1_STATE":
-                                    continue
-                                elif p_id == "GLOBAL_DIV_STATE":
-                                    self.win_trade_counter = int(p.get("sub_trade") or 0)
-                                    self.upline_9of10_pool = float(p.get("entry_price") or 0.0)
-                                    self.global_div_1of10_pool = float(p.get("invested") or 0.0)
-                                    if lbl_raw.startswith("{"):
-                                        try:
-                                            g_meta = json.loads(lbl_raw)
-                                            self.owner_profit_5pct_pool = float(g_meta.get("owner") or 0.0)
-                                            self.airdrop_5pct_pool = float(g_meta.get("airdrop") or 0.0)
-                                            self.charity_5pct_pool = float(g_meta.get("charity") or 0.0)
-                                            self.owner_shine_fee_pool = float(g_meta.get("shineFee") or 0.0)
-                                            self.owner_fee_pool = float(g_meta.get("ownerFeePool") or 0.0)
-                                        except Exception:
-                                            pass
-                                elif p_id == "REF_PRICE_STATE":
-                                    if lbl_raw.startswith("{"):
-                                        try:
-                                            r_map = json.loads(lbl_raw)
-                                            self.home_last_ref_price = float(r_map.get("home") or 0.0)
-                                            self.micro_last_ref_price = float(r_map.get("micro") or 0.0)
-                                            self.killer2_last_ref_price = float(r_map.get("k2") or 0.0)
-                                            self.killer3_last_ref_price = float(r_map.get("k3") or 0.0)
-                                            self.hyper_last_ref_price = float(r_map.get("hyper") or 0.0)
-                                            self.singularity_last_ref_price = float(r_map.get("sng") or 0.0)
-                                        except Exception:
-                                            pass
-                                elif p_id == "COMMODITY_STATE":
-                                    if lbl_raw.startswith("{"):
-                                        try:
-                                            c_map = json.loads(lbl_raw)
-                                            for prod in self.commodity_products:
-                                                if prod["id"] in c_map:
-                                                    p_info = c_map[prod["id"]]
-                                                    prod["currentPrice"] = float(p_info.get("p", prod["basePrice"]))
-                                                    prod["high24h"] = float(p_info.get("h", prod["currentPrice"]))
-                                                    prod["low24h"] = float(p_info.get("l", prod["currentPrice"]))
-                                                    prod["volume"] = int(p_info.get("v", prod["volume"]))
-                                                    prod["change24h"] = round(((prod["currentPrice"] - prod["basePrice"]) / prod["basePrice"]) * 100.0, 2)
-                                        except Exception:
-                                            pass
-                                elif p_id.startswith("AIR9_"):
-                                    self.airdrop_positions.append(pos_obj)
-                                elif p_id.startswith("CHR10_"):
-                                    self.charity_positions.append(pos_obj)
-                                elif p_id.startswith("AIR_"):
-                                    w_air = p_id[4:].lower()
-                                    extra = {}
-                                    try:
-                                        extra = json.loads(lbl_raw) if lbl_raw.startswith("{") else {}
-                                    except Exception:
-                                        extra = {}
-                                    airdrop_user_store[w_air] = {
-                                        "success": True,
-                                        "shineBalance": float(p.get("invested") or 0.0),
-                                        "holdings": extra.get("holdings", []),
-                                        "ordersHistory": extra.get("ordersHistory", []),
-                                        "realizedProfit": float(p.get("sol_amount") or 0.0),
-                                        "profit24h": float(p.get("entry_price") or 0.0)
-                                    }
-                                elif p_id.startswith("ID1_"):
-                                    continue
-                                elif p_id.startswith("SNG_"):
-                                    self.singularity_positions.append(pos_obj)
-                                    r_idx = pos_obj["round"]
-                                    self.singularity_round_trades_done[r_idx] = self.singularity_round_trades_done.get(r_idx, 0) + 1
-                                    if parsed_donor > 0:
-                                        self.singularity_round_spent[parsed_donor] = round(self.singularity_round_spent.get(parsed_donor, 0.0) + pos_obj["invested"], 2)
-                                        self.singularity_round_borrowed[r_idx] = round(self.singularity_round_borrowed.get(r_idx, 0.0) + pos_obj["invested"], 2)
-                                    else:
-                                        self.singularity_round_spent[r_idx] = round(self.singularity_round_spent.get(r_idx, 0.0) + pos_obj["invested"], 2)
-                                    if pos_obj.get("isMacro", False):
-                                        self.singularity_macro_sol += pos_obj["solAmount"]
-                                        self.singularity_macro_invested += pos_obj["invested"]
-                                elif p_id.startswith("HYPER_"):
-                                    self.hyper_positions.append(pos_obj)
-                                    r_idx = pos_obj["round"]
-                                    self.hyper_round_trades_done[r_idx] = self.hyper_round_trades_done.get(r_idx, 0) + 1
-                                    if parsed_donor > 0:
-                                        self.hyper_round_spent[parsed_donor] = round(self.hyper_round_spent.get(parsed_donor, 0.0) + pos_obj["invested"], 2)
-                                        self.hyper_round_borrowed[r_idx] = round(self.hyper_round_borrowed.get(r_idx, 0.0) + pos_obj["invested"], 2)
-                                    else:
-                                        self.hyper_round_spent[r_idx] = round(self.hyper_round_spent.get(r_idx, 0.0) + pos_obj["invested"], 2)
-                                elif p_id.startswith("M_"):
-                                    self.micro_positions.append(pos_obj)
-                                    r_idx = pos_obj["round"]
-                                    self.micro_round_trades_done[r_idx] = self.micro_round_trades_done.get(r_idx, 0) + 1
-                                    if parsed_donor > 0:
-                                        self.micro_round_spent[parsed_donor] = round(self.micro_round_spent.get(parsed_donor, 0.0) + pos_obj["invested"], 2)
-                                        self.micro_round_borrowed[r_idx] = round(self.micro_round_borrowed.get(r_idx, 0.0) + pos_obj["invested"], 2)
-                                    else:
-                                        self.micro_round_spent[r_idx] = round(self.micro_round_spent.get(r_idx, 0.0) + pos_obj["invested"], 2)
-                                elif p_id.startswith("K2_"):
-                                    self.killer2_positions.append(pos_obj)
-                                    r_idx = pos_obj["round"]
-                                    self.killer2_round_trades_done[r_idx] = self.killer2_round_trades_done.get(r_idx, 0) + 1
-                                    if parsed_donor > 0:
-                                        self.killer2_round_spent[parsed_donor] = round(self.killer2_round_spent.get(parsed_donor, 0.0) + pos_obj["invested"], 2)
-                                        self.killer2_round_borrowed[r_idx] = round(self.killer2_round_borrowed.get(r_idx, 0.0) + pos_obj["invested"], 2)
-                                    else:
-                                        self.killer2_round_spent[r_idx] = round(self.killer2_round_spent.get(r_idx, 0.0) + pos_obj["invested"], 2)
-                                elif p_id.startswith("K3_"):
-                                    self.killer3_positions.append(pos_obj)
-                                    r_idx = pos_obj["round"]
-                                    self.killer3_round_trades_done[r_idx] = self.killer3_round_trades_done.get(r_idx, 0) + 1
-                                    if parsed_donor > 0:
-                                        self.killer3_round_spent[parsed_donor] = round(self.killer3_round_spent.get(parsed_donor, 0.0) + pos_obj["invested"], 2)
-                                        self.killer3_round_borrowed[r_idx] = round(self.killer3_round_borrowed.get(r_idx, 0.0) + pos_obj["invested"], 2)
-                                    else:
-                                        self.killer3_round_spent[r_idx] = round(self.killer3_round_spent.get(r_idx, 0.0) + pos_obj["invested"], 2)
-                                elif p_id.startswith("MAN_"):
-                                    lbl_parts = str(pos_obj.get("label", "")).split("|")
-                                    w_owner = lbl_parts[-1].lower() if len(lbl_parts) > 1 and lbl_parts[-1].lower().startswith("0x") else ""
-                                    pos_obj["label"] = lbl_parts[0]
-                                    pos_obj["wallet"] = w_owner
-                                    lbl_str = lbl_parts[0].upper()
-                                    if "TP_SL" in lbl_str or "TP/SL" in lbl_str or "OCO" in lbl_str:
-                                        pos_obj["orderType"] = "TP_SL"
-                                    elif "TRAILING" in lbl_str:
-                                        pos_obj["orderType"] = "TRAILING_STOP"
-                                    elif "LIMIT" in lbl_str:
-                                        pos_obj["orderType"] = "LIMIT"
-                                    elif "TRIGGER" in lbl_str:
-                                        pos_obj["orderType"] = "TRIGGER"
-                                    elif "AUTO_LOOP" in lbl_str or "LOOP" in lbl_str:
-                                        pos_obj["orderType"] = "AUTO_LOOP"
-                                    else:
-                                        pos_obj["orderType"] = "MARKET"
-                                    self.wallet_active_positions.append(pos_obj)
-                                elif p_id.startswith("ORD_"):
-                                    lbl_meta = str(p.get("label", "")).split("|")
-                                    o_type = lbl_meta[1] if len(lbl_meta) > 1 else "LIMIT"
-                                    o_side = lbl_meta[2] if len(lbl_meta) > 2 else "BUY"
-                                    cb_val = float(lbl_meta[3]) if len(lbl_meta) > 3 else 1.0
-                                    act_p = float(lbl_meta[4]) if len(lbl_meta) > 4 else float(p.get("entry_price", 0.0))
-                                    trig_p = float(lbl_meta[5]) if len(lbl_meta) > 5 else float(p.get("target_price", 0.0))
-                                    o_price = float(p.get("entry_price", 0.0))
-                                    lim_saved = float(lbl_meta[6]) if len(lbl_meta) > 6 else o_price
-                                    is_act_saved = (lbl_meta[7] == "1") if len(lbl_meta) > 7 else False
-                                    w_owner = lbl_meta[8].lower() if len(lbl_meta) > 8 and lbl_meta[8].lower().startswith("0x") else ""
-                                    o_invested = float(p.get("invested", 0.0))
-                                    o_sol = float(p.get("sol_amount", 0.0))
-                                    if o_sol <= 0 and o_price > 0 and o_invested > 0:
-                                        o_sol = round(o_invested / o_price, 4)
-                                    ord_obj = {
-                                        "id": p_id,
-                                        "orderId": p_id,
-                                        "wallet": w_owner,
-                                        "orderType": o_type,
-                                        "side": o_side,
-                                        "amount": o_invested if o_side == "BUY" else o_sol,
-                                        "solAmount": o_sol,
-                                        "invested": o_invested,
-                                        "price": o_price,
-                                        "entryPrice": o_price,
-                                        "activationPrice": act_p,
-                                        "isActivated": is_act_saved,
-                                        "stopPrice": trig_p,
-                                        "limitPrice": lim_saved,
-                                        "triggerDirection": "BELOW" if trig_p <= act_p else "ABOVE",
-                                        "callbackPct": cb_val,
-                                        "peakTracked": act_p,
-                                        "lowestTracked": act_p,
-                                        "status": "OPEN",
-                                        "statusText": f"{o_type} {o_side} @ ${round(o_price, 2)}",
-                                        "timestamp": p.get("created_at", datetime.now(timezone.utc).isoformat())
-                                    }
-                                    self.wallet_open_orders.append(ord_obj)
-                                elif p_id.startswith("BOT_"):
-                                    if not hasattr(self, "copy_subscribers"):
-                                        self.copy_subscribers = []
-                                    lbl_parts = str(pos_obj.get("label", "")).split("|")
-                                    b_type = lbl_parts[1] if len(lbl_parts) > 1 else "VELOCITY_DCA"
-                                    s_allowed = int(lbl_parts[2]) if len(lbl_parts) > 2 else 1
-                                    b_amt = float(pos_obj.get("invested", 10.0))
-                                    pnl_saved = float(lbl_parts[3]) if len(lbl_parts) > 3 else 0.0
-                                    w_owner = lbl_parts[4].lower() if len(lbl_parts) > 4 and lbl_parts[4].lower().startswith("0x") else ""
-                                    self.copy_subscribers.append({
-                                        "id": p_id,
-                                        "wallet": w_owner,
-                                        "botType": b_type,
-                                        "totalCapital": b_amt,
-                                        "availableReserve": b_amt,
-                                        "slotSize": round(b_amt / max(1, s_allowed), 2),
-                                        "slotsAllowed": s_allowed,
-                                        "activeSlots": 0,
-                                        "realizedPnl": pnl_saved,
-                                        "activePositions": [],
-                                        "entryPrice": float(pos_obj.get("entryPrice", self.live_price)),
-                                        "timestamp": p.get("created_at", datetime.now(timezone.utc).isoformat())
-                                    })
-                                elif p_id.startswith("CPOS_"):
-                                    lbl_parts = str(pos_obj.get("label", "")).split("|")
-                                    parent_sub_id = lbl_parts[1] if len(lbl_parts) > 1 else ""
-                                    if hasattr(self, "copy_subscribers"):
-                                        for sub in self.copy_subscribers:
-                                            if sub.get("id") == parent_sub_id:
-                                                c_entry = float(pos_obj.get("entryPrice", 0.0)) or float(p.get("entry_price", 0.0))
-                                                c_inv = float(pos_obj.get("invested", 0.0)) or float(p.get("invested", 0.0))
-                                                c_sol = float(pos_obj.get("solAmount", 0.0)) or float(p.get("sol_amount", 0.0))
-                                                sub["activePositions"].append({
-                                                    "posId": p_id,
-                                                    "wallet": sub.get("wallet", ""),
-                                                    "entryPrice": c_entry,
-                                                    "invested": c_inv,
-                                                    "solAmount": c_sol,
-                                                    "timestamp": p.get("created_at", datetime.now(timezone.utc).isoformat())
-                                                })
-                                                sub["activeSlots"] = len(sub["activePositions"])
-                                                sub["availableReserve"] = max(0.0, float(sub.get("availableReserve", 0.0)) - c_inv)
-                                elif p_id.startswith("ATL_"):
-                                    lbl_parts = str(p.get("label", "")).split("|")
-                                    b_cb = float(lbl_parts[1]) if len(lbl_parts) > 1 else 0.01
-                                    s_cb = float(lbl_parts[2]) if len(lbl_parts) > 2 else 0.01
-                                    a_rep = (lbl_parts[3] == "1") if len(lbl_parts) > 3 else True
-                                    stg = lbl_parts[4] if len(lbl_parts) > 4 else ("WAITING_SELL_TRIGGER" if float(p.get("sol_amount", 0.0)) > 0 else "WAITING_BUY_TRIGGER")
-                                    b_trig = float(lbl_parts[5]) if len(lbl_parts) > 5 else float(p.get("entry_price", 0.0))
-                                    s_trig = float(p.get("target_price", 0.0))
-                                    cur_peak = float(lbl_parts[6]) if len(lbl_parts) > 6 else s_trig
-                                    cur_low = float(lbl_parts[7]) if len(lbl_parts) > 7 else 0.0
-                                    w_owner = lbl_parts[8].lower() if len(lbl_parts) > 8 and lbl_parts[8].lower().startswith("0x") else ""
-                                    sol_qty = float(p.get("sol_amount", 0.0))
-                                    inv_amt = float(p.get("invested", 10.0))
-                                    exec_p = float(p.get("entry_price", 0.0)) if sol_qty > 0 else 0.0
-                                    loop_obj = {
-                                        "id": p_id,
-                                        "wallet": w_owner,
-                                        "usdtAmount": inv_amt,
-                                        "buyTrigger": b_trig,
-                                        "buyCallbackPct": b_cb,
-                                        "sellTrigger": s_trig,
-                                        "sellCallbackPct": s_cb,
-                                        "autoRepeat": a_rep,
-                                        "stage": stg,
-                                        "solBought": sol_qty,
-                                        "buyExecutedPrice": exec_p,
-                                        "lowestTracked": cur_low,
-                                        "peakTracked": cur_peak,
-                                        "profitRealized": 0.0,
-                                        "status": f"ARMED (TARGET ${s_trig})" if sol_qty > 0 else f"WAITING BUY (${b_trig})"
-                                    }
-                                    self.auto_loops.append(loop_obj)
-                                else:
-                                    loaded_positions.append(pos_obj)
-
-                            self.active_positions = loaded_positions
-                            regular_pos = [p for p in self.active_positions if not p.get("isMacro", False)]
-                            macro_pos = [p for p in self.active_positions if p.get("isMacro", False)]
-
-                            all_scalp_sol = (
-                                sum(p["solAmount"] for p in self.micro_positions)
-                                + sum(p["solAmount"] for p in self.killer2_positions)
-                                + sum(p["solAmount"] for p in self.killer3_positions)
-                                + sum(p["solAmount"] for p in self.hyper_positions)
-                                + sum(p["solAmount"] for p in self.singularity_positions)
-                            )
-                            all_scalp_inv = (
-                                sum(p["invested"] for p in self.micro_positions)
-                                + sum(p["invested"] for p in self.killer2_positions)
-                                + sum(p["invested"] for p in self.killer3_positions)
-                                + sum(p["invested"] for p in self.hyper_positions)
-                                + sum(p["invested"] for p in self.singularity_positions)
-                            )
-                            self.sol_balance = sum(p["solAmount"] for p in regular_pos) + all_scalp_sol
-                            self.invested_amount = sum(p["invested"] for p in regular_pos) + all_scalp_inv
-                            self.macro_vault_sol = sum(p["solAmount"] for p in macro_pos)
-                            self.macro_vault_invested = sum(p["invested"] for p in macro_pos)
-                            self.avg_entry_price = round(self.invested_amount / self.sol_balance if self.sol_balance > 0 else 0.0, 2)
-                            self.sub_trade_count = len(regular_pos)
-                            self.round_trades_done = {r: 0 for r in range(1, 11)}
-                            self.home_round_spent = {r: 0.0 for r in range(1, 11)}
-                            self.home_round_borrowed = {r: 0.0 for r in range(1, 11)}
-                            for p in regular_pos + macro_pos:
-                                r_idx = p.get("round", 1)
-                                b_don = p.get("borrowedFrom", 0)
-                                if not p.get("isMacro", False):
-                                    self.round_trades_done[r_idx] = self.round_trades_done.get(r_idx, 0) + 1
-                                if b_don > 0:
-                                    self.home_round_spent[b_don] = round(self.home_round_spent.get(b_don, 0.0) + float(p.get("invested", 0.0)), 2)
-                                    self.home_round_borrowed[r_idx] = round(self.home_round_borrowed.get(r_idx, 0.0) + float(p.get("invested", 0.0)), 2)
-                                else:
-                                    self.home_round_spent[r_idx] = round(self.home_round_spent.get(r_idx, 0.0) + float(p.get("invested", 0.0)), 2)
-
-                async with session.get(f"{SUPABASE_URL}/rest/v1/trades_history?created_at=gte.{self.contract_deploy_iso}&order=created_at.desc&limit=500") as resp:
-                    if resp.status == 200:
-                        t_data = await resp.json()
-                        if isinstance(t_data, list):
-                            bot_logs = []
-                            wallet_logs = []
-                            scalp_logs = []
-                            all_logs = []
-                            seen_trade_keys = set()
-                            m_pnl = 0.0
-                            m_count = 0
-                            k2_pnl = 0.0
-                            k2_count = 0
-                            k3_pnl = 0.0
-                            k3_count = 0
-                            h_pnl = 0.0
-                            sng_pnl = 0.0
-                            spot_closed_profit = 0.0
-                            wallet_pnl = 0.0
-
-                            micro_logs = []
-                            killer2_logs = []
-                            killer3_logs = []
-                            hyper_logs = []
-                            sng_logs = []
-
-                            for t in t_data:
-                                e_raw = str(t.get("exec_type", ""))
-                                e_parts = e_raw.split("|")
-                                e_type = e_parts[0].upper()
-                                t_wallet = e_parts[1].lower() if len(e_parts) > 1 and e_parts[1].lower().startswith("0x") else ""
-                                ord_id = str(t.get("order_id", "")).upper()
-                                side_raw = str(t.get("side") or "BUY").upper()
-                                p_val = float(t.get("profit", 0.0))
-                                s_qty_val = float(t.get("sol_amount") or 0.0)
-                                if "CANCEL" in e_type or e_type.startswith("OPEN_") or e_type in {"LOCKED_FOR_SELL", "PARTIAL_LOCK_UPD", "PARTIAL_REMAINDER", "TRAIL", "LOOP_REARMED", "LOOP_EDITED", "LIMIT_FILLED", "TRAILING_FILLED", "TRIGGER_FILLED", "OCO_FILLED", "COPY_SUB_CLOSED"}:
-                                    continue
-                                dedup_key = f"{ord_id}_{side_raw}_{t.get('created_at')}"
-                                if dedup_key in seen_trade_keys:
-                                    continue
-                                seen_trade_keys.add(dedup_key)
-
-                                formatted_t = {
-                                    "orderId": ord_id,
-                                    "wallet": t_wallet,
-                                    "side": t.get("side") or "BUY",
-                                    "price": float(t.get("price") or 0.0),
-                                    "solAmount": s_qty_val,
-                                    "fee": float(t.get("fee") or 0.0),
-                                    "profit": p_val,
-                                    "realizedPnl": p_val,
-                                    "round": int(t.get("round") or 1),
-                                    "execType": e_type,
-                                    "timestamp": t.get("created_at") or datetime.now(timezone.utc).isoformat()
-                                }
-                                if ord_id.startswith(("AIR9_", "CHR10_")) or "ROUND9_" in e_type or "ROUND10_" in e_type:
-                                    continue
-                                if ord_id.startswith("ID1_") or "ID1_SHOWCASE" in e_type:
-                                    continue
-                                all_logs.append(formatted_t)
-                                is_sell_trade = (t.get("side") in ["SELL", "AUTO_LOOP_SELL"] or "SELL" in e_type or "EXIT" in e_type or "PROFIT" in e_type)
-
-                                if ord_id.startswith(("MAN_", "ATL_", "ORD_", "COPY_", "CPOS_", "BOT_")) or any(k in e_type for k in ["BUY_FILLED", "SELL_FILLED", "AUTO_TRAILING_LOOP", "MANUAL", "COPY"]):
-                                    wallet_logs.append(formatted_t)
-                                    if is_sell_trade:
-                                        wallet_pnl += p_val
-                                        if t_wallet:
-                                            self.wallet_manual_pnl[t_wallet] = round(self.wallet_manual_pnl.get(t_wallet, 0.0) + p_val, 4)
-                                elif ord_id.startswith("SNG_") or "SINGULARITY" in e_type:
-                                    sng_logs.append(formatted_t)
-                                    if is_sell_trade:
-                                        sng_pnl += p_val
-                                elif ord_id.startswith("HYPER_") or (("HYPER" in e_type or "TITAN_POOL" in e_type) and not ord_id.startswith("SNG_")):
-                                    hyper_logs.append(formatted_t)
-                                    if is_sell_trade:
-                                        h_pnl += p_val
-                                elif ord_id.startswith("M_") or (("MICRO" in e_type or "APEX" in e_type) and not ord_id.startswith("SNG_")):
-                                    micro_logs.append(formatted_t)
-                                    scalp_logs.append(formatted_t)
-                                    if is_sell_trade:
-                                        m_count += 1
-                                        m_pnl += p_val
-                                elif ord_id.startswith("K2_") or (("KILLER2" in e_type or "QUANTUM" in e_type) and not ord_id.startswith("SNG_")):
-                                    killer2_logs.append(formatted_t)
-                                    scalp_logs.append(formatted_t)
-                                    if is_sell_trade:
-                                        k2_count += 1
-                                        k2_pnl += p_val
-                                elif ord_id.startswith("K3_") or (("KILLER3" in e_type or "ABYSS" in e_type) and not ord_id.startswith("SNG_")):
-                                    killer3_logs.append(formatted_t)
-                                    scalp_logs.append(formatted_t)
-                                    if is_sell_trade:
-                                        k3_count += 1
-                                        k3_pnl += p_val
-                                else:
-                                    bot_logs.append(formatted_t)
-                                    if is_sell_trade:
-                                        spot_closed_profit += p_val
-
-                            self.trades_history = all_logs[:200]
-                            self.spot_trades_history = bot_logs[:200]
-                            self.micro_trades_history = micro_logs[:200]
-                            self.killer2_trades_history = killer2_logs[:200]
-                            self.killer3_trades_history = killer3_logs[:200]
-                            self.hyper_trades_history = hyper_logs[:200]
-                            self.singularity_trades_history = sng_logs[:200]
-                            self.scalp_trades_history = scalp_logs[:200]
-                            self.manual_trades_history = wallet_logs[:200]
-
-                            if self.micro_realized_pnl == 0.0 and m_pnl != 0.0:
-                                self.micro_realized_pnl = round(m_pnl, 4)
-                            self.micro_total_trades = m_count
-                            if self.killer2_realized_pnl == 0.0 and k2_pnl != 0.0:
-                                self.killer2_realized_pnl = round(k2_pnl, 4)
-                            self.killer2_total_trades = k2_count
-                            if self.killer3_realized_pnl == 0.0 and k3_pnl != 0.0:
-                                self.killer3_realized_pnl = round(k3_pnl, 4)
-                            self.killer3_total_trades = k3_count
-                            if self.hyper_realized_pnl == 0.0 and h_pnl != 0.0:
-                                self.hyper_realized_pnl = round(h_pnl, 4)
-                            self.hyper_total_trades = len([t for t in hyper_logs if str(t.get("side","")).upper() == "SELL"])
-                            if self.singularity_realized_pnl == 0.0 and sng_pnl != 0.0:
-                                self.singularity_realized_pnl = round(sng_pnl, 4)
-                            self.singularity_total_trades = len([t for t in sng_logs if str(t.get("side","")).upper() == "SELL"])
-                            if self.spot_realized_pnl == 0.0 and spot_closed_profit != 0.0:
-                                self.spot_realized_pnl = round(spot_closed_profit, 4)
-                            if self.manual_realized_pnl == 0.0 and wallet_pnl != 0.0:
-                                self.manual_realized_pnl = round(wallet_pnl, 4)
-                            summed_all = round(self.spot_realized_pnl + self.micro_realized_pnl + self.killer2_realized_pnl + self.killer3_realized_pnl + self.hyper_realized_pnl + self.singularity_realized_pnl, 4)
-                            if summed_all != 0.0 or self.realized_pnl == 0.0:
-                                self.realized_pnl = summed_all
-                            if self.win_trade_counter == 0 and self.realized_pnl > 0.0:
-                                bot_sells = [x for x in reversed(all_logs) if str(x.get("side", "")).upper() == "SELL" and not str(x.get("orderId", "")).startswith(("MAN_", "ATL_", "ORD_", "COPY_", "CPOS_", "BOT_", "ID1_")) and float(x.get("profit", 0.0)) > 0.0]
-                                for bs in bot_sells:
-                                    self.win_trade_counter += 1
-                                    fp = round(float(bs.get("profit", 0.0)) * 0.05, 6)
-                                    if self.win_trade_counter % 10 == 0:
-                                        self.global_div_1of10_pool = round(self.global_div_1of10_pool + fp, 6)
-                                    else:
-                                        self.upline_9of10_pool = round(self.upline_9of10_pool + fp, 6)
-                                if self.win_trade_counter > 0:
-                                    asyncio.create_task(self.db_save_global_div_state())
-
-                            total_active_cost = self.invested_amount + self.macro_vault_invested
-                            if self.total_user_capital <= 0:
-                                self.usdt_balance = 0.0
-                            else:
-                                self.usdt_balance = max(0.0, round(self.total_user_capital + self.realized_pnl - total_active_cost, 2))
-
-                            self.hyper_pool_balance = self.usdt_balance
-                            self.singularity_pool_balance = self.usdt_balance
-
-                            if regular_pos:
-                                self.ts_high = max(float(p.get("entryPrice", 0.0)) for p in regular_pos)
-                            self.recalc_manual_balance()
-                            self.db_loaded = True
-                            asyncio.create_task(self.db_sync_state())
-        except Exception as e:
-            print(f"DATABASE LOAD ERROR: {e}")
-            return
-
-    async def db_sync_state(self, force=False):
-        if not getattr(self, "db_loaded", False) or self.live_price <= 0:
-            return
-        now_ts = datetime.now(timezone.utc).timestamp()
-        if not force and (now_ts - self.last_db_sync_ts) < 2.0:
-            return
-        self.last_db_sync_ts = now_ts
-        try:
-            payload = {
-                "id": 1,
-                "total_user_capital": round(self.total_user_capital, 2),
-                "usdt_balance": round(self.usdt_balance, 2),
-                "wallet_balance": round(self.manual_test_balance, 2),
-                "manual_realized_pnl": round(self.manual_realized_pnl, 4),
-                "sol_balance": round(self.sol_balance, 4),
-                "invested_amount": round(self.invested_amount, 2),
-                "avg_entry_price": round(self.avg_entry_price, 2),
-                "realized_pnl": round(self.realized_pnl, 4),
-                "spot_realized_pnl": round(self.spot_realized_pnl, 4),
-                "micro_realized_pnl": round(self.micro_realized_pnl, 4),
-                "killer2_realized_pnl": round(self.killer2_realized_pnl, 4),
-                "killer3_realized_pnl": round(self.killer3_realized_pnl, 4),
-                "hyper_realized_pnl": round(self.hyper_realized_pnl, 4),
-                "hyper_pool_balance": round(self.hyper_pool_balance, 2),
-                "singularity_realized_pnl": round(self.singularity_realized_pnl, 4),
-                "singularity_pool_balance": round(self.singularity_pool_balance, 2),
-                "active_phase": self.active_phase,
-                "active_round": self.active_round,
-                "sub_trade_count": self.sub_trade_count,
-                "updated_at": datetime.now(timezone.utc).isoformat()
-            }
-            session = await self.get_http_session()
-            await asyncio.gather(
-                session.post(f"{SUPABASE_URL}/rest/v1/bot_state?on_conflict=id", json=payload),
-                self.db_save_ref_prices(),
-                return_exceptions=True
-            )
-        except Exception:
-            pass
-
-    async def db_save_buy(self, pos, trade_data):
-        try:
-            session = await self.get_http_session()
-            pos_row = {
-                "id": pos["id"],
-                "round": pos["round"],
-                "sub_trade": pos["subTrade"],
-                "label": pos["label"],
-                "entry_price": pos["entryPrice"],
-                "sol_amount": pos["solAmount"],
-                "invested": pos["invested"],
-                "is_macro": pos.get("isMacro", False),
-                "target_price": pos.get("targetPrice", 0.0)
-            }
-            db_trade_row = {
-                "order_id": str(trade_data.get("order_id") or trade_data.get("orderId")),
-                "side": str(trade_data.get("side", "BUY")),
-                "price": float(trade_data.get("price", 0.0)),
-                "sol_amount": float(trade_data.get("sol_amount") or trade_data.get("solAmount", 0.0)),
-                "fee": float(trade_data.get("fee", 0.0)),
-                "profit": float(trade_data.get("profit", 0.0)),
-                "round": int(trade_data.get("round", 0)),
-                "exec_type": str(trade_data.get("exec_type") or trade_data.get("execType", "BUY")),
-                "created_at": trade_data.get("created_at") or trade_data.get("timestamp") or datetime.now(timezone.utc).isoformat()
-            }
-            await asyncio.gather(
-                session.post(f"{SUPABASE_URL}/rest/v1/active_positions?on_conflict=id", json=pos_row),
-                session.post(f"{SUPABASE_URL}/rest/v1/trades_history", json=db_trade_row),
-                return_exceptions=True
-            )
-            await self.db_sync_state(force=True)
-        except Exception:
-            pass
-
-    async def db_save_sell_individual(self, pos_id, trade_data):
-        try:
-            db_row = {
-                "order_id": str(trade_data.get("order_id") or trade_data.get("orderId")),
-                "side": str(trade_data.get("side")),
-                "price": float(trade_data.get("price", 0.0)),
-                "sol_amount": float(trade_data.get("sol_amount") or trade_data.get("solAmount", 0.0)),
-                "fee": float(trade_data.get("fee", 0.0)),
-                "profit": float(trade_data.get("profit", 0.0)),
-                "round": int(trade_data.get("round", 0)),
-                "exec_type": str(trade_data.get("exec_type") or trade_data.get("execType", "SELL")),
-                "created_at": trade_data.get("timestamp") or datetime.now(timezone.utc).isoformat()
-            }
-            session = await self.get_http_session()
-            await asyncio.gather(
-                session.delete(f"{SUPABASE_URL}/rest/v1/active_positions?id=eq.{pos_id}"),
-                session.post(f"{SUPABASE_URL}/rest/v1/trades_history", json=db_row),
-                return_exceptions=True
-            )
-            await self.db_sync_state()
-        except Exception:
-            pass
-
-    async def db_save_engine_trade(self, trade_data):
-        try:
-            db_row = {
-                "order_id": str(trade_data.get("order_id") or trade_data.get("orderId")),
-                "side": str(trade_data.get("side")),
-                "price": float(trade_data.get("price", 0.0)),
-                "sol_amount": float(trade_data.get("sol_amount") or trade_data.get("solAmount", 0.0)),
-                "fee": float(trade_data.get("fee", 0.0)),
-                "profit": float(trade_data.get("profit", 0.0)),
-                "round": int(trade_data.get("round", 0)),
-                "exec_type": str(trade_data.get("exec_type") or trade_data.get("execType", "ENGINE")),
-                "created_at": trade_data.get("timestamp") or datetime.now(timezone.utc).isoformat()
-            }
-            session = await self.get_http_session()
-            await session.post(f"{SUPABASE_URL}/rest/v1/trades_history", json=db_row)
-            await self.db_sync_state()
-        except Exception:
-            pass
-
-    def process_market_trades(self, trades):
-        if not trades:
-            return
-        if not hasattr(self, "whale_trades_window"):
-            self.whale_trades_window = []
-
-        now_ts = datetime.now(timezone.utc).timestamp()
-        for t in trades:
-            price = float(t.get("p", 0.0))
-            qty = float(t.get("q", 0.0))
-            is_buyer_maker = t.get("m", False)
-            trade_val = price * qty
-            if trade_val >= 250.0:
-                is_aggressive_buy = not is_buyer_maker
-                weight = 3.0 if trade_val >= 10000.0 else (2.0 if trade_val >= 2500.0 else 1.0)
-                self.whale_trades_window.append({
-                    "val": trade_val * weight,
-                    "rawVal": trade_val,
-                    "isBuy": is_aggressive_buy,
-                    "time": now_ts
-                })
-
-        cutoff_120 = now_ts - 120.0
-        cutoff_15 = now_ts - 15.0
-        cutoff_5 = now_ts - 5.0
-        kept = []
-        buy_vol = 0.0
-        sell_vol = 0.0
-        f_buy = 0.0
-        f_sell = 0.0
-        b5_buy = 0.0
-        b5_sell = 0.0
-        for x in self.whale_trades_window:
-            xt = x["time"]
-            if xt >= cutoff_120:
-                kept.append(x)
-                xv = x["val"]
-                if x["isBuy"]:
-                    buy_vol += xv
-                    if xt >= cutoff_15:
-                        f_buy += xv
-                        if xt >= cutoff_5:
-                            b5_buy += xv
-                else:
-                    sell_vol += xv
-                    if xt >= cutoff_15:
-                        f_sell += xv
-                        if xt >= cutoff_5:
-                            b5_sell += xv
-        self.whale_trades_window = kept
-
-        if len(kept) > 0:
-            total_vol = buy_vol + sell_vol
-            self.cvd_net_volume = round(buy_vol - sell_vol, 2)
-            f_tot = f_buy + f_sell
-            self.whale_fast_cvd = round(f_buy - f_sell, 2)
-            self.whale_fast_ratio = round((f_buy / f_tot) * 100.0, 1) if f_tot > 0 else 50.0
-            b5_cvd = b5_buy - b5_sell
-            b5_tot = b5_buy + b5_sell
-            b5_ratio = (b5_buy / b5_tot) * 100.0 if b5_tot > 0 else 50.0
-            if total_vol > 0:
-                ratio = round((buy_vol / total_vol) * 100.0, 1)
-                self.whale_orderflow_ratio = ratio
-                if (ratio >= 58.0 and self.cvd_net_volume > 4000.0) or (self.whale_fast_ratio >= 66.0 and self.whale_fast_cvd > 3000.0) or (b5_ratio >= 72.0 and b5_cvd > 1500.0):
-                    self.whale_sentiment = "BULLISH"
-                    self.whale_boost_multiplier = 1.30
-                    self.whale_dump_alert = False
-                elif (ratio <= 40.0 and self.cvd_net_volume < -4000.0) or (self.whale_fast_ratio <= 34.0 and self.whale_fast_cvd < -3000.0) or (b5_ratio <= 28.0 and b5_cvd < -1500.0):
-                    self.whale_sentiment = "BEARISH"
-                    self.whale_boost_multiplier = 0.80
-                    self.whale_dump_alert = True
-                else:
-                    self.whale_sentiment = "NEUTRAL"
-                    self.whale_boost_multiplier = 1.0
-                    self.whale_dump_alert = False
-
-    def update_quant_indicators(self, new_price):
-        if new_price <= 0:
-            return
-        now_ts = datetime.now(timezone.utc).timestamp()
-        if (now_ts - self.quant_last_sample_ts) >= 0.5 or len(self.quant_prices) == 0:
-            self.quant_last_sample_ts = now_ts
-            self.quant_prices.append(float(new_price))
-            if len(self.quant_prices) > 100:
-                self.quant_prices.pop(0)
-        if len(self.quant_prices) >= 15:
-            gains = []
-            losses = []
-            recent = self.quant_prices[-15:]
-            for idx in range(1, len(recent)):
-                diff = recent[idx] - recent[idx - 1]
-                if diff > 0:
-                    gains.append(diff)
-                    losses.append(0.0)
-                else:
-                    gains.append(0.0)
-                    losses.append(abs(diff))
-            avg_g = sum(gains) / 14.0
-            avg_l = sum(losses) / 14.0
-            if avg_l == 0:
-                self.quant_rsi = 100.0 if avg_g > 0 else 50.0
-            else:
-                rs = avg_g / avg_l
-                self.quant_rsi = round(100.0 - (100.0 / (1.0 + rs)), 2)
-        if len(self.quant_prices) >= 21:
-            def calc_ema(vals, span):
-                k = 2.0 / (span + 1.0)
-                e = vals[0]
-                for v in vals[1:]:
-                    e = (v * k) + (e * (1.0 - k))
-                return e
-            ema7 = calc_ema(self.quant_prices[-21:], 7)
-            ema21 = calc_ema(self.quant_prices[-21:], 21)
-            if ema7 > ema21 * 1.0008:
-                self.quant_trend = "UP"
-            elif ema7 < ema21 * 0.9992:
-                self.quant_trend = "DOWN"
-            else:
-                self.quant_trend = "NEUTRAL"
-        if self.quant_rsi <= 32.0 or self.orderbook_bid_ratio >= 68.0 or (self.whale_fast_ratio >= 65.0 and self.whale_fast_cvd > 2500.0):
-            self.quant_dip_mult = 0.75
-            self.quant_size_mult = 1.25
-        elif self.quant_rsi >= 72.0 or self.whale_dump_alert or self.orderbook_bid_ratio <= 32.0:
-            self.quant_dip_mult = 1.45
-            self.quant_size_mult = 0.85
-        else:
-            self.quant_dip_mult = 1.0
-            self.quant_size_mult = 1.0
-        if self.quant_trend == "UP" or self.whale_sentiment == "BULLISH" or self.orderbook_bid_ratio >= 65.0:
-            self.quant_trail_mult = 1.25
-        elif self.quant_rsi >= 74.0 or self.whale_sentiment == "BEARISH" or self.orderbook_bid_ratio <= 35.0:
-            self.quant_trail_mult = 0.75
-        else:
-            self.quant_trail_mult = 1.0
-
-    def process_book_ticker(self, bid_qty, ask_qty):
-        tot = bid_qty + ask_qty
-        if tot > 0:
-            raw_ratio = (bid_qty / tot) * 100.0
-            self.orderbook_bid_ratio = round((self.orderbook_bid_ratio * 0.7) + (raw_ratio * 0.3), 1)
-
-    def sync_phase_and_round(self):
-        if self.live_price <= 0:
-            return
-        step = 250.0
-        round_step = 25.0
-        phase = int(max(0.0, self.live_price - 0.0001) / step) + 1
-        if phase > 10:
-            phase = 10
-        if phase < 1:
-            phase = 1
-        self.active_phase = phase
-        if self.live_price > self.grid_top:
-            while self.live_price > self.grid_top:
-                self.grid_top += round_step
-        elif self.live_price <= 250.0 and self.grid_top > 250.0:
-            has_high_pos = any(float(p.get("entryPrice", 0.0)) > 250.0 for p in (self.active_positions + self.micro_positions + self.killer2_positions + self.killer3_positions + self.hyper_positions + self.singularity_positions))
-            if not has_high_pos:
-                self.grid_top = 250.0
-        calculated_round = int(max(0.0, self.grid_top - self.live_price) / round_step) + 1
-        if calculated_round < 1:
-            calculated_round = 1
-        if calculated_round > 10:
-            calculated_round = 10
-        self.active_round = calculated_round
-        self.sub_trade_count = self.round_trades_done.get(self.active_round, 0)
-
-    def get_state(self, wallet=""):
-        req_wallet = str(wallet or "").strip()
-        eff_wallet = req_wallet if req_wallet else self.connected_wallet_address
-        eff_lower = eff_wallet.lower()
-        eff_onchain_usdt = float(self.wallet_usdt_map.get(eff_lower, self.wallet_onchain_usdt)) if eff_lower else 0.0
-        scalp_sol = (
-            sum(p.get("solAmount", 0.0) for p in self.micro_positions)
-            + sum(p.get("solAmount", 0.0) for p in self.killer2_positions)
-            + sum(p.get("solAmount", 0.0) for p in self.killer3_positions)
-            + sum(p.get("solAmount", 0.0) for p in self.hyper_positions)
-            + sum(p.get("solAmount", 0.0) for p in self.singularity_positions)
-        )
-        scalp_inv = (
-            sum(p.get("invested", 0.0) for p in self.micro_positions)
-            + sum(p.get("invested", 0.0) for p in self.killer2_positions)
-            + sum(p.get("invested", 0.0) for p in self.killer3_positions)
-            + sum(p.get("invested", 0.0) for p in self.hyper_positions)
-            + sum(p.get("invested", 0.0) for p in self.singularity_positions)
-        )
-        reg_sol = sum(p.get("solAmount", 0.0) for p in self.active_positions if not p.get("isMacro", False))
-        reg_inv = sum(p.get("invested", 0.0) for p in self.active_positions if not p.get("isMacro", False))
-        all_sol = reg_sol + scalp_sol + self.macro_vault_sol
-        all_invested = reg_inv + scalp_inv + self.macro_vault_invested
-        total_cap = self.usdt_balance + all_invested
-        unrealized_pnl = 0.0
-        pnl_pct = 0.0
-
-        if all_sol > 0 and all_invested > 0:
-            current_val = all_sol * self.live_price
-            unrealized_pnl = current_val - all_invested
-            pnl_pct = (unrealized_pnl / all_invested) * 100.0
-
-        alloc_pct = self.round_allocations.get(self.active_round, 0.20) * 100.0
-        combined_entry = (all_invested / all_sol) if all_sol > 0 else 0.0
-
-                def calc_bot_ts_state(pos_list, rules, floor_mult):
-            if not pos_list or self.live_price <= 0:
-                return 0.0, 0.0, "IDLE"
-            lead_pos = min(pos_list, key=lambda p: float(p.get("entryPrice", self.live_price)))
-            p_entry = float(lead_pos.get("entryPrice", self.live_price))
-            p_peak = max(float(lead_pos.get("ts_high", p_entry)), self.live_price)
-            gain_pct = (p_peak - p_entry) / p_entry if p_entry > 0 else 0.0
-            pb_pct = 0.0
-            stg = "ARMED"
-            for g_req, pb_val, s_title in rules:
-                if gain_pct >= g_req:
-                    pb_pct = pb_val
-                    stg = s_title
-                    break
-            stop_val = max(round(p_entry * floor_mult, 2), round(p_peak * (1.0 - pb_pct), 2)) if pb_pct > 0.0 else round(p_entry * floor_mult, 2)
-            return round(p_peak, 2), stop_val, stg
-
-        home_ts_h, home_ts_l, home_stg = calc_bot_ts_state([p for p in self.active_positions if not p.get("isMacro", False)], [(0.0200, 0.0026, "STAGE_3"), (0.0120, 0.0020, "STAGE_2"), (0.0070, 0.0014, "STAGE_1")], 1.0048)
-        if home_ts_l > 0 and self.ts_low <= 0:
-            self.ts_low = home_ts_l
-        if home_ts_h > 0 and self.ts_high <= 0:
-            self.ts_high = home_ts_h
-        if self.ts_stage in ["IDLE", "1.0%", ""] and home_stg != "IDLE":
-            self.ts_stage = home_stg
-        h_ts_h, h_ts_l, h_stg = calc_bot_ts_state(self.hyper_positions, [(0.0320, 0.0038, "STAGE_3"), (0.0210, 0.0028, "STAGE_2"), (0.0120, 0.0020, "STAGE_1")], 1.0085)
-        m_ts_h, m_ts_l, m_stg = calc_bot_ts_state(self.micro_positions, [(0.0150, 0.0022, "STAGE_3"), (0.0095, 0.0018, "STAGE_2"), (0.0055, 0.0012, "STAGE_1")], 1.0040)
-        k2_ts_h, k2_ts_l, k2_stg = calc_bot_ts_state(self.killer2_positions, [(0.0210, 0.0026, "STAGE_3"), (0.0130, 0.0020, "STAGE_2"), (0.0075, 0.0014, "STAGE_1")], 1.0052)
-        k3_ts_h, k3_ts_l, k3_stg = calc_bot_ts_state(self.killer3_positions, [(0.0275, 0.0032, "STAGE_3"), (0.0175, 0.0025, "STAGE_2"), (0.0100, 0.0018, "STAGE_1")], 1.0070)
-        sng_ts_h, sng_ts_l, sng_stg = calc_bot_ts_state(self.singularity_positions, [(0.0380, 0.0042, "STAGE_3"), (0.0250, 0.0032, "STAGE_2"), (0.0145, 0.0024, "STAGE_1")], 1.0100)
-
-        ai_thoughts = ""
-        regular_pos = [p for p in self.active_positions if not p.get("isMacro", False)]
-        if self.is_paused:
-            ai_thoughts = "Engine is paused. Tap RUNNING to resume automated market scan and execution."
-        elif self.cooldown_remaining > 0:
-            ai_thoughts = f"Previous profit secured! Engine is cooling down for {self.cooldown_remaining}s before next entry."
-        elif len(regular_pos) == 0:
-            if self.whale_sentiment == "BEARISH":
-                ai_thoughts = f"Institutional selling pressure detected ({self.whale_orderflow_ratio}% sell volume). Holding dry powder safely."
-            else:
-                target_dip_val = round(self.live_price * 0.982, 2)
-                ai_thoughts = f"Scanning orderbook: Current price is ${round(self.live_price, 2)} with {self.whale_orderflow_ratio}% Buy Volume. Waiting for dip confirmation near ${target_dip_val}."
-        else:
-            last_entry = regular_pos[-1]["entryPrice"]
-            if self.live_price > self.avg_entry_price:
-                ai_thoughts = f"Position in profit! Avg entry ${round(self.avg_entry_price, 2)}, live price ${round(self.live_price, 2)}. Dynamic Trailing Stop tracking peak."
-            else:
-                ai_thoughts = f"Market trading below entry (${last_entry}). DCA Trailing Buy radar armed for confirmed rebound."
-
-        user_w_positions = [p for p in self.wallet_active_positions if eff_lower and str(p.get("wallet") or "").lower() == eff_lower]
-        user_w_orders = [o for o in self.wallet_open_orders if eff_lower and str(o.get("wallet") or "").lower() == eff_lower]
-        user_auto_loops = [a for a in self.auto_loops if eff_lower and str(a.get("wallet") or "").lower() == eff_lower]
-        user_copy_subs = [s for s in getattr(self, "copy_subscribers", []) if eff_lower and str(s.get("wallet") or "").lower() == eff_lower]
-        user_manual_trades = [t for t in self.manual_trades_history if eff_lower and str(t.get("wallet") or "").lower() == eff_lower]
-
-        positions_list = []
-        for p in user_w_positions:
-            p_sol = float(p.get("solAmount", 0.0))
-            p_inv = float(p.get("invested", 0.0))
-            p_ent = float(p.get("entryPrice", self.live_price))
-            positions_list.append({
-                "id": p.get("id"),
-                "orderId": p.get("id"),
-                "round": 0,
-                "subTrade": 0,
-                "label": p.get("label", "MANUAL POSITION"),
-                "side": p.get("side", "BUY"),
-                "entryPrice": round(p_ent, 2),
-                "solAmount": round(p_sol, 4),
-                "invested": round(p_inv, 2),
-                "orderType": p.get("orderType", "MARKET"),
-                "isManualWallet": True,
-                "status": "HOLDING",
-                "timestamp": p.get("timestamp", datetime.now(timezone.utc).isoformat())
-            })
-
-        open_orders_list = []
-        for o in user_w_orders:
-            o_price = float(o.get("price", self.live_price))
-            o_sol = float(o.get("solAmount", 0.0))
-            o_inv = float(o.get("invested", o.get("amount", 0.0)))
-            o_type = o.get("orderType", "LIMIT")
-            open_orders_list.append({
-                "id": o.get("id"),
-                "orderId": o.get("id"),
-                "orderType": o_type,
-                "side": o.get("side", "BUY"),
-                "amount": round(o_inv, 2) if o.get("side") == "BUY" else round(o_sol, 4),
-                "solAmount": round(o_sol, 4),
-                "invested": round(o_inv, 2),
-                "price": round(o_price, 2),
-                "entryPrice": round(o_price, 2),
-                "stopPrice": round(float(o.get("stopPrice", 0.0)), 2),
-                "limitPrice": round(float(o.get("limitPrice", o_price)), 2),
-                "callbackPct": float(o.get("callbackPct", 1.0)),
-                "status": o.get("status", "OPEN"),
-                "statusText": o.get("statusText", f"{o_type} {o.get('side', 'BUY')} @ ${round(o_price, 2)}"),
-                "timestamp": o.get("timestamp", datetime.now(timezone.utc).isoformat())
-            })
-        atl_sol_total = 0.0
-        atl_inv_total = 0.0
-        for atl in user_auto_loops:
-            s_bought = float(atl.get("solBought", 0.0))
-            if s_bought > 0:
-                atl_sol_total += s_bought
-                atl_inv_total += float(atl.get("usdtAmount", 0.0))
-                positions_list.insert(0, {
-                    "id": atl.get("id"),
-                    "round": 0,
-                    "subTrade": 0,
-                    "label": f"LOOP HOLDING ({atl.get('id')})",
-                    "side": "BUY",
-                    "entryPrice": round(float(atl.get("buyExecutedPrice", self.live_price)), 2),
-                    "solAmount": round(s_bought, 4),
-                    "invested": round(float(atl.get("usdtAmount", 0.0)), 2),
-                    "orderType": "AUTO_LOOP",
-                    "isManualWallet": True,
-                    "status": "HOLDING",
-                    "timestamp": datetime.now(timezone.utc).isoformat()
-                })
-            else:
-                open_orders_list.insert(0, {
-                    "id": atl.get("id"),
-                    "orderId": atl.get("id"),
-                    "orderType": "Auto Trailing Loop",
-                    "side": "BUY",
-                    "amount": atl.get("usdtAmount", 0.0),
-                    "solAmount": 0.0,
-                    "invested": round(atl.get("usdtAmount", 0.0), 2),
-                    "price": round(atl.get("buyTrigger", 0.0), 2),
-                    "entryPrice": 0.0,
-                    "stopPrice": round(atl.get("buyTrigger", 0.0), 2),
-                    "limitPrice": round(atl.get("sellTrigger", 0.0), 2),
-                    "callbackPct": atl.get("buyCallbackPct", 0.01),
-                    "status": "OPEN",
-                    "statusText": atl.get("status", "OPEN"),
-                    "label": "Auto Trailing Loop",
-                    "timestamp": datetime.now(timezone.utc).isoformat()
-                })
-
-        open_sell_sol = sum(float(o.get("solAmount", 0.0)) for o in user_w_orders if o.get("side") == "SELL")
-        open_sell_inv = sum(float(o.get("invested", 0.0)) for o in user_w_orders if o.get("side") == "SELL")
-        copy_sol = sum(float(cp.get("solAmount", 0.0)) for s in user_copy_subs for cp in s.get("activePositions", []))
-        copy_inv = sum(float(cp.get("invested", 0.0)) for s in user_copy_subs for cp in s.get("activePositions", []))
-        copy_reserve = sum(float(s.get("availableReserve", 0.0)) for s in user_copy_subs)
-
-        w_sol_total = sum(float(p.get("solAmount", 0.0)) for p in user_w_positions) + atl_sol_total + open_sell_sol + copy_sol
-        w_invested_total = sum(float(p.get("invested", 0.0)) for p in user_w_positions) + atl_inv_total + open_sell_inv + copy_inv
-        w_avg_entry = round(w_invested_total / w_sol_total, 2) if w_sol_total > 0 else 0.0
-
-        w_unreal_pnl = round((w_sol_total * self.live_price) - w_invested_total, 2) if w_sol_total > 0 and self.live_price > 0 else 0.0
-        w_unreal_pct = round((w_unreal_pnl / w_invested_total) * 100.0, 2) if w_invested_total > 0 else 0.0
-
-        eff_manual_bal = float(self.wallet_manual_balance.get(eff_lower, eff_onchain_usdt)) if eff_lower else 0.0
-        eff_manual_pnl = float(self.wallet_manual_pnl.get(eff_lower, 0.0)) if eff_lower else 0.0
-        w_locked_usdt = sum(float(o.get("invested", o.get("amount", 0.0))) for o in open_orders_list if o.get("side") == "BUY") + copy_reserve
-        w_total_usdt = round(eff_manual_bal + w_locked_usdt, 2)
-
-        return {
-            "isPaused": self.is_paused,
-            "price": self.live_price,
-            "livePrice": self.live_price,
-            "connectedWallet": eff_wallet,
-            "walletOnchainUsdt": round(eff_onchain_usdt, 2),
-            "manualTestBalance": round(eff_manual_bal, 2),
-            "walletLockedUsdt": round(w_locked_usdt, 2),
-            "walletTotalUsdt": w_total_usdt,
-            "walletSol": round(w_sol_total, 4),
-            "walletInvested": round(w_invested_total, 2),
-            "walletAvgEntry": w_avg_entry,
-            "walletUnrealizedPnl": w_unreal_pnl,
-            "walletUnrealizedPct": w_unreal_pct,
-            "walletRealizedPnl": round(eff_manual_pnl, 2),
-            "walletActivePositions": positions_list,
-            "walletOpenOrders": open_orders_list,
-            "openOrders": open_orders_list,
-            "orders": open_orders_list,
-            "pnl": round(unrealized_pnl, 2),
-            "pnlPct": round(pnl_pct, 2),
-            "usdtBalance": round(self.usdt_balance, 2),
-            "solBalance": round(all_sol, 4),
-            "avgEntryPrice": round(combined_entry, 2),
-            "investedAmount": round(all_invested, 2),
-            "totalCapital": round(total_cap, 2),
-            "tsHigh": round(self.ts_high, 2),
-            "tsLow": round(self.ts_low, 2),
-            "trailingStage": self.ts_stage,
-            "tbActive": self.tb_active,
-            "tbStage": self.tb_stage,
-            "tbLowest": round(self.tb_lowest_price, 2),
-            "activePhase": self.active_phase,
-            "activeRound": self.active_round,
-            "allocationPct": str(alloc_pct),
-            "spotRealizedPnl": round(self.spot_realized_pnl, 2),
-            "realizedPnl": round(self.realized_pnl, 2),
-            "winTradeCounter": int(self.win_trade_counter),
-            "upline9of10Pool": round(self.upline_9of10_pool, 6),
-            "globalDiv1of10Pool": round(self.global_div_1of10_pool, 6),
-            "gridTop": round(self.grid_top, 2),
-            "ownerProfit5pctPool": round(self.owner_profit_5pct_pool, 6),
-            "airdrop5pctPool": round(self.airdrop_5pct_pool, 6),
-            "charity5pctPool": round(self.charity_5pct_pool, 6),
-            "airdropPositions": self.airdrop_positions,
-            "charityPositions": self.charity_positions,
-            "commodityMarket": self.commodity_products,
-            "ownerShineFeePool": round(self.owner_shine_fee_pool, 6),
-            "cooldownRemaining": self.cooldown_remaining,
-            "macroVaultSol": round(self.macro_vault_sol, 4),
-            "macroVaultInvested": round(self.macro_vault_invested, 2),
-            "whaleOrderflow": self.whale_orderflow_ratio,
-            "whaleSentiment": self.whale_sentiment,
-            "whaleBoost": getattr(self, "whale_boost_multiplier", 1.0),
-            "whaleDumpAlert": getattr(self, "whale_dump_alert", False),
-            "cvdNetVolume": getattr(self, "cvd_net_volume", 0.0),
-            "solanaDexMode": getattr(self, "solana_dex_mode", "MAINNET"),
-            "canManualTrade": True,
-            "subTradeCount": self.sub_trade_count,
-            "maxSubTrades": self.max_sub_trades,
-            "activePositions": self.active_positions,
-            "tradesHistory": self.trades_history,
-            "spotTradesHistory": [{
-                "orderId": p["id"],
-                "side": "BUY",
-                "price": float(p.get("entryPrice", 0.0)),
-                "solAmount": float(p.get("solAmount", 0.0)),
-                "fee": 0.0,
-                "profit": 0.0,
-                "isOpen": True,
-                "round": p.get("round", 1),
-                "execType": "ACTIVE_POSITION",
-                "timestamp": p.get("timestamp", datetime.now(timezone.utc).isoformat())
-            } for p in self.active_positions] + self.spot_trades_history,
-            "microTradesHistory": self.micro_trades_history,
-            "killer2TradesHistory": self.killer2_trades_history,
-            "killer3TradesHistory": self.killer3_trades_history,
-            "scalpTradesHistory": self.scalp_trades_history,
-            "manualTradesHistory": user_manual_trades,
-            "latestSignal": self.latest_signal,
-           "botThought": ai_thoughts,
-            "ownerRealCapital": round(self.owner_real_capital, 2),
-            "activeUsersCount": max(1, int(getattr(self, "home_pool_users", 1))),
-            "hyperPoolActive": self.total_user_capital >= 300.0,
-            "ownerFeePool": round(self.owner_fee_pool, 6),
-            "hyperPoolUsers": max(1, int(getattr(self, "hyper_pool_users", 1))),
-            "hyperPoolBalance": round(self.usdt_balance + sum(p.get("invested", 0.0) for p in self.hyper_positions), 2),
-            "hyperUserInvestment": round(self.total_user_capital, 2),
-            "hyperTradeSize": round(self.get_tier_config()["size"], 2),
-            "hyperPositions": self.hyper_positions,
-            "hyperRealizedPnl": round(self.hyper_realized_pnl, 4),
-            "hyperTotalTrades": self.hyper_total_trades,
-            "hyperTradesHistory": getattr(self, "hyper_trades_history", []),
-            "hyperUserDailyPnl": round(self.hyper_realized_pnl, 4),
-            "hyperTsHigh": h_ts_h,
-            "hyperTsLow": h_ts_l,
-            "hyperTrailingStage": h_stg,
-            "microTsHigh": m_ts_h,
-            "microTsLow": m_ts_l,
-            "microTrailingStage": m_stg,
-            "killer2TsHigh": k2_ts_h,
-            "killer2TsLow": k2_ts_l,
-            "killer2TrailingStage": k2_stg,
-            "killer3TsHigh": k3_ts_h,
-            "killer3TsLow": k3_ts_l,
-            "killer3TrailingStage": k3_stg,
-            "singularityTsHigh": sng_ts_h,
-            "singularityTsLow": sng_ts_l,
-            "singularityTrailingStage": sng_stg,
-            "microPoolUsers": getattr(self, "micro_pool_users", 1),
-            "microPoolBalance": round(self.usdt_balance + sum(p.get("invested", 0.0) for p in self.micro_positions), 2),
-            "microUserInvestment": round(self.total_user_capital, 2),
-            "microUserDailyPnl": round(self.micro_realized_pnl / max(1, getattr(self, "micro_pool_users", 1)), 4),
-            "microPositions": self.micro_positions,
-            "microRealizedPnl": round(self.micro_realized_pnl, 4),
-            "microTotalTrades": self.micro_total_trades,
-            "microIdleFundAvail": round(self.usdt_balance if self.usdt_balance >= self.get_min_order_size() else 0.0, 2),
-            "microTbLowest": round(self.micro_tb_lowest, 2),
-            "killer2TbLowest": round(self.killer2_tb_lowest, 2),
-            "killer3TbLowest": round(self.killer3_tb_lowest, 2),
-            "hyperTbLowest": round(self.hyper_tb_lowest, 2),
-            "killer2PoolUsers": getattr(self, "killer2_pool_users", 1),
-            "killer2PoolBalance": round(self.usdt_balance + sum(p.get("invested", 0.0) for p in self.killer2_positions), 2),
-            "killer2UserInvestment": round(self.total_user_capital, 2),
-            "killer2UserDailyPnl": round(self.killer2_realized_pnl / max(1, getattr(self, "killer2_pool_users", 1)), 4),
-            "killer2Positions": self.killer2_positions,
-            "killer2RealizedPnl": round(self.killer2_realized_pnl, 4),
-            "killer2TotalTrades": self.killer2_total_trades,
-            "killer2IdleFundAvail": round(self.usdt_balance if self.usdt_balance >= self.get_min_order_size() else 0.0, 2),
-            "killer3PoolUsers": getattr(self, "killer3_pool_users", 1),
-            "killer3PoolBalance": round(self.usdt_balance + sum(p.get("invested", 0.0) for p in self.killer3_positions), 2),
-            "killer3UserInvestment": round(self.total_user_capital, 2),
-            "killer3UserDailyPnl": round(self.killer3_realized_pnl / max(1, getattr(self, "killer3_pool_users", 1)), 4),
-            "killer3Positions": self.killer3_positions,
-            "killer3RealizedPnl": round(self.killer3_realized_pnl, 4),
-            "killer3TotalTrades": self.killer3_total_trades,
-            "killer3IdleFundAvail": round(self.usdt_balance if self.usdt_balance >= self.get_min_order_size() else 0.0, 2),
-            "singularityActive": self.total_user_capital >= 400.0,
-            "singularityUsers": max(1, int(getattr(self, "singularity_users", 1))),
-            "singularityPoolBalance": round(self.usdt_balance + sum(p.get("invested", 0.0) for p in self.singularity_positions), 2),
-            "singularityUserInvestment": round(self.total_user_capital, 2),
-            "singularityTradeSize": round(self.get_bot_slot_allocation("SINGULARITY")["size"], 2),
-            "singularityPositions": self.singularity_positions,
-            "singularityRealizedPnl": round(self.singularity_realized_pnl, 4),
-            "singularityTotalTrades": self.singularity_total_trades,
-            "singularityTradesHistory": getattr(self, "singularity_trades_history", []),
-            "singularityUserDailyPnl": round(self.singularity_realized_pnl, 4),
-            "singularityMacroSol": round(self.singularity_macro_sol, 4),
-            "singularityMacroInvested": round(self.singularity_macro_invested, 2),
-            "singularityTbLowest": round(self.singularity_tb_lowest, 2),
-           "autoLoops": user_auto_loops,
-            "copySubscribers": user_copy_subs,
-            "networkMode": self.network_mode,
-            "dexExecutionMode": self.dex_execution_mode,
-            "lastDexTxHash": self.last_dex_tx_hash
+        if (friendsAmt > 0) {
+            safeTransfer(usdtToken, friendsWallet, friendsAmt);
         }
-
-    def get_round_top_price(self, round_num):
-        return self.grid_top - ((round_num - 1) * 25.0)
-
-    def get_eligible_donor_rounds(self, cur_rnd):
-        if cur_rnd == 8:
-            return [1, 2, 3, 4, 5, 6, 7]
-        elif cur_rnd == 7:
-            return [1, 2, 3, 4, 5, 6]
-        elif cur_rnd == 6:
-            return [1, 2, 3, 4, 5]
-        elif cur_rnd == 5:
-            return [1, 2, 3, 4]
-        return []
-
-    def allocate_round_budget(self, spent_dict, borrowed_dict, cur_rnd, target_size, total_pool_budget):
-        if cur_rnd in [9, 10] or total_pool_budget <= 0:
-            return False, 0
-        donors = self.get_eligible_donor_rounds(cur_rnd)
-        eligible_rounds = [cur_rnd] + donors
-        total_elig_cap = sum(self.round_allocations.get(r, 0.0) * total_pool_budget for r in eligible_rounds)
-        if total_elig_cap < target_size and cur_rnd in [1, 2, 3, 4, 5]:
-            total_elig_cap = max(total_elig_cap, min(total_pool_budget, target_size))
-        total_elig_spent = sum(spent_dict.get(r, 0.0) for r in eligible_rounds)
-        if (total_elig_cap - total_elig_spent + 0.05) < target_size:
-            return False, 0
-        round_max = self.round_allocations.get(cur_rnd, 0.10) * total_pool_budget
-        round_spent = spent_dict.get(cur_rnd, 0.0)
-        if (round_max - round_spent) >= target_size:
-            spent_dict[cur_rnd] = round(round_spent + target_size, 2)
-            return True, 0
-        for r_donor in donors:
-            d_alloc = self.round_allocations.get(r_donor, 0.10) * total_pool_budget
-            d_spent = spent_dict.get(r_donor, 0.0)
-            if (d_alloc - d_spent) >= target_size:
-                spent_dict[r_donor] = round(d_spent + target_size, 2)
-                borrowed_dict[cur_rnd] = round(borrowed_dict.get(cur_rnd, 0.0) + target_size, 2)
-                return True, r_donor
-        best_donor = cur_rnd
-        best_free = round_max - round_spent
-        for r_donor in donors:
-            d_alloc = self.round_allocations.get(r_donor, 0.10) * total_pool_budget
-            d_free = d_alloc - spent_dict.get(r_donor, 0.0)
-            if d_free > best_free:
-                best_free = d_free
-                best_donor = r_donor
-        if best_donor == cur_rnd:
-            spent_dict[cur_rnd] = round(spent_dict.get(cur_rnd, 0.0) + target_size, 2)
-            return True, 0
-        spent_dict[best_donor] = round(spent_dict.get(best_donor, 0.0) + target_size, 2)
-        borrowed_dict[cur_rnd] = round(borrowed_dict.get(cur_rnd, 0.0) + target_size, 2)
-        return True, best_donor
-
-    def process_round_transitions(self):
-        if self.is_paused or self.live_price <= 0:
-            return
-        cur_p = float(self.live_price)
-        cur_rnd = self.active_round
-
-        for r_chk in [8, 7, 6, 5]:
-            r_top = self.get_round_top_price(r_chk)
-            if cur_p >= (r_top - 1.0) or cur_rnd < r_chk:
-                for p in list(self.active_positions):
-                    if not p.get("isMacro", False) and p.get("round") == r_chk and p.get("borrowedFrom", 0) > 0:
-                        inv_val = float(p["invested"])
-                        est_p = round((float(p["solAmount"]) * cur_p * (1.0 - self.taker_fee_pct)) - inv_val, 4)
-                        if est_p >= max(self.min_net_profit_usdt, round(inv_val * 0.0002, 4)):
-                            self.execute_sell_individual(p)
-                for p in list(self.micro_positions):
-                    if p.get("round") == r_chk and p.get("borrowedFrom", 0) > 0:
-                        inv_val = float(p["invested"])
-                        est_p = round((float(p["solAmount"]) * cur_p * (1.0 - self.taker_fee_pct)) - inv_val, 4)
-                        if est_p >= max(self.min_net_profit_usdt, round(inv_val * 0.0002, 4)):
-                            self.execute_micro_sell(p)
-                for p in list(self.killer2_positions):
-                    if p.get("round") == r_chk and p.get("borrowedFrom", 0) > 0:
-                        inv_val = float(p["invested"])
-                        est_p = round((float(p["solAmount"]) * cur_p * (1.0 - self.taker_fee_pct)) - inv_val, 4)
-                        if est_p >= max(self.min_net_profit_usdt, round(inv_val * 0.0002, 4)):
-                            self.execute_killer2_sell(p)
-                for p in list(self.killer3_positions):
-                    if p.get("round") == r_chk and p.get("borrowedFrom", 0) > 0:
-                        inv_val = float(p["invested"])
-                        est_p = round((float(p["solAmount"]) * cur_p * (1.0 - self.taker_fee_pct)) - inv_val, 4)
-                        if est_p >= max(self.min_net_profit_usdt, round(inv_val * 0.0002, 4)):
-                            self.execute_killer3_sell(p)
-                for p in list(self.hyper_positions):
-                    if p.get("round") == r_chk and p.get("borrowedFrom", 0) > 0:
-                        inv_val = float(p["invested"])
-                        est_p = round((float(p["solAmount"]) * cur_p * (1.0 - self.taker_fee_pct)) - inv_val, 4)
-                        if est_p >= max(self.min_net_profit_usdt, round(inv_val * 0.0002, 4)):
-                            self.execute_hyper_sell(p)
-                for p in list(self.singularity_positions):
-                    if p.get("round") == r_chk and p.get("borrowedFrom", 0) > 0:
-                        inv_val = float(p["invested"])
-                        est_p = round((float(p["solAmount"]) * cur_p * (1.0 - self.taker_fee_pct)) - inv_val, 4)
-                        if est_p >= max(self.min_net_profit_usdt, round(inv_val * 0.0002, 4)):
-                            self.execute_singularity_sell(p)
-
-    def execute_buy(self, is_sub_trade=False, escalate_round=False):
-        if self.is_paused or self.live_price <= 0:
-            return
-        self.sync_phase_and_round()
-        cur_rnd = self.active_round
-        if cur_rnd in [9, 10]:
-            return
-        min_ord = self.get_min_order_size()
-        if self.usdt_balance < min_ord:
-            return
-        if self.total_user_capital < 8.0:
-            return
-        cfg = self.get_bot_slot_allocation("HOME")
-        max_allowed_slots = cfg["slots"]
-        reg_open = len([p for p in self.active_positions if not p.get("isMacro", False)])
-        if reg_open >= max_allowed_slots:
-            return
-
-        current_done = self.round_trades_done.get(cur_rnd, 0)
-        if current_done >= max_allowed_slots:
-            return
-
-        target_size = min(self.usdt_balance, max(min_ord, cfg["size"]))
-        allowed, borrowed_donor = self.allocate_round_budget(self.home_round_spent, self.home_round_borrowed, cur_rnd, target_size, cfg["bot_fund"])
-        if not allowed:
-            return
-        invest_target = target_size
-        fee = invest_target * self.taker_fee_pct
-        owner_spread = max(0.0, fee - (invest_target * self.dex_actual_fee_pct))
-        self.owner_fee_pool = round(self.owner_fee_pool + owner_spread, 6)
-        net_invest = invest_target - fee
-        sol_bought = net_invest / self.live_price
-        self.usdt_balance = round(self.usdt_balance - invest_target, 2)
-        self.round_trades_done[cur_rnd] = self.round_trades_done.get(cur_rnd, 0) + 1
-        self.sub_trade_count = self.round_trades_done[cur_rnd]
-        pos_id = str(uuid.uuid4())[:8].upper()
-
-        asyncio.create_task(self.dispatch_dex_swap(True, invest_target, owner_spread))
-        target_exit = round(self.live_price + 0.40, 2)
-        if borrowed_donor > 0:
-            pos_label = f"R{cur_rnd} (LOAN R{borrowed_donor} #{self.sub_trade_count})"
-        else:
-            pos_label = f"R{cur_rnd} (Trade {self.sub_trade_count}/{max_allowed_slots})"
-        pos = {
-            "id": pos_id,
-            "round": cur_rnd,
-            "subTrade": self.sub_trade_count,
-            "label": pos_label,
-            "entryPrice": round(self.live_price, 2),
-            "solAmount": round(sol_bought, 4),
-            "invested": round(invest_target, 2),
-            "isMacro": False,
-            "borrowedFrom": borrowed_donor,
-            "targetPrice": target_exit,
-            "ts_high": round(self.live_price, 2),
-            "ts_low": 0.0,
-            "timestamp": datetime.now(timezone.utc).isoformat()
+        if (appAmt > 0) {
+            safeTransfer(usdtToken, appMaintenanceWallet, appAmt);
         }
-
-        self.active_positions.append(pos)
-        self.sync_portfolio_totals()
-        self.trigger_copy_buy("VELOCITY_DCA", self.live_price)
-        t_record = {
-            "orderId": pos_id + "_B",
-            "side": "BUY",
-            "price": round(self.live_price, 2),
-            "solAmount": round(sol_bought, 4),
-            "fee": round(fee, 4),
-            "profit": 0.0,
-            "round": cur_rnd,
-            "execType": "WHALE_MAKER_MATCHED",
-            "orderflowRatio": self.whale_orderflow_ratio,
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-        self.trades_history.insert(0, t_record)
-        self.trades_history = self.trades_history[:200]
-        self.spot_trades_history.insert(0, t_record)
-        self.spot_trades_history = self.spot_trades_history[:200]
-        self.home_last_ref_price = self.live_price
-        self.latest_signal = {
-            "action": "BUY",
-            "price": round(self.live_price, 2),
-            "text": f"BUY SOL NOW @ ${round(self.live_price, 2)} (Whale Rebound Confirmed)"
-        }
-        asyncio.create_task(self.db_save_buy(pos, {
-            "order_id": pos_id + "_B",
-            "side": "BUY",
-            "price": round(self.live_price, 2),
-            "sol_amount": round(sol_bought, 4),
-            "fee": round(fee, 4),
-            "profit": 0.0,
-            "round": cur_rnd,
-            "exec_type": "WHALE_MAKER_MATCHED"
-        }))
-        self.ts_high = round(self.live_price, 2)
-        self.ts_low = 0.0
-        self.ts_stage = "1.0%"
-        self.tb_active = False
-
-    def execute_manual_buy(self, amount_usdt=50.0, order_type="MARKET", limit_price=0.0, wallet_addr=""):
-        w_low = str(wallet_addr or self.connected_wallet_address or "").lower().strip()
-        if not w_low:
-            return
-        target_price = self.live_price if order_type == "MARKET" or limit_price <= 0 else limit_price
-        if amount_usdt <= 0 or target_price <= 0:
-            return
-        avail_bal = float(self.wallet_manual_balance.get(w_low, self.wallet_usdt_map.get(w_low, 0.0)))
-        if avail_bal < amount_usdt:
-            amount_usdt = avail_bal
-        if amount_usdt <= 0:
-            return
-        fee = amount_usdt * self.taker_fee_pct
-        self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (amount_usdt * self.dex_actual_fee_pct)), 6)
-        net_invest = amount_usdt - fee
-        sol_bought = net_invest / target_price
-        pos_id = "MAN_" + str(uuid.uuid4())[:6]
-        manual_pos = {
-            "id": pos_id,
-            "wallet": w_low,
-            "round": 0,
-            "subTrade": 0,
-            "label": f"WALLET {order_type} BUY",
-            "side": "BUY",
-            "entryPrice": round(target_price, 2),
-            "solAmount": round(sol_bought, 4),
-            "invested": round(amount_usdt, 2),
-            "orderType": order_type,
-            "isManualWallet": True,
-            "status": "FILLED",
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-        self.wallet_active_positions.insert(0, manual_pos)
-        t_record = {
-            "orderId": pos_id,
-            "wallet": w_low,
-            "side": "BUY",
-            "price": round(target_price, 2),
-            "solAmount": round(sol_bought, 4),
-            "invested": round(amount_usdt, 2),
-            "fee": round(fee, 4),
-            "profit": 0.0,
-            "execType": f"{order_type}_BUY_FILLED",
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-        self.manual_trades_history.insert(0, t_record)
-        self.manual_trades_history = self.manual_trades_history[:200]
-        self.recalc_manual_balance(w_low)
-        db_pos = dict(manual_pos)
-        db_pos["label"] = f"{manual_pos['label']}|{w_low}"
-        db_tr = dict(t_record)
-        db_tr["execType"] = f"{order_type}_BUY_FILLED|{w_low}"
-        asyncio.create_task(self.db_save_buy(db_pos, db_tr))
-        asyncio.create_task(manager.broadcast(""))
-
-    def trigger_copy_buy(self, bot_type, buy_price):
-        if not hasattr(self, "copy_subscribers") or not self.copy_subscribers or buy_price <= 0:
-            return
-        for sub in list(self.copy_subscribers):
-            if sub.get("botType") == bot_type:
-                slot_size = float(sub.get("slotSize", 0.0))
-                reserve = float(sub.get("availableReserve", 0.0))
-                positions = sub.get("activePositions", [])
-                max_slots = int(sub.get("slotsAllowed", 10))
-                if slot_size >= 10.0 and reserve >= slot_size and len(positions) < max_slots:
-                    fee = slot_size * self.taker_fee_pct
-                    sol_qty = (slot_size - fee) / buy_price
-                    pos_id = "CPOS_" + str(uuid.uuid4())[:6]
-                    sub_w = str(sub.get("wallet") or "").lower()
-                    pos_item = {
-                        "posId": pos_id,
-                        "wallet": sub_w,
-                        "entryPrice": round(buy_price, 2),
-                        "invested": round(slot_size, 2),
-                        "solAmount": round(sol_qty, 4),
-                        "timestamp": datetime.now(timezone.utc).isoformat()
-                    }
-                    positions.append(pos_item)
-                    sub["activePositions"] = positions
-                    sub["availableReserve"] = round(reserve - slot_size, 2)
-                    sub["activeSlots"] = len(positions)
-                    t_buy = {
-                        "orderId": pos_id,
-                        "wallet": sub_w,
-                        "side": "BUY",
-                        "price": round(buy_price, 2),
-                        "solAmount": round(sol_qty, 4),
-                        "invested": round(slot_size, 2),
-                        "fee": round(fee, 4),
-                        "profit": 0.0,
-                        "execType": f"COPY_{bot_type}_DIP_BUY",
-                        "timestamp": datetime.now(timezone.utc).isoformat()
-                    }
-                    self.manual_trades_history.insert(0, t_buy)
-                    c_pos_record = {
-                        "id": pos_id,
-                        "round": 0,
-                        "subTrade": 0,
-                        "label": f"CPOS|{sub.get('id')}|{bot_type}|{sub_w}",
-                        "entryPrice": round(buy_price, 2),
-                        "solAmount": round(sol_qty, 4),
-                        "invested": round(slot_size, 2),
-                        "isMacro": False,
-                        "targetPrice": 0.0
-                    }
-                    db_t_buy = dict(t_buy)
-                    db_t_buy["execType"] = f"COPY_{bot_type}_DIP_BUY|{sub_w}"
-                    asyncio.create_task(self.db_save_buy(c_pos_record, db_t_buy))
-                    asyncio.create_task(self.db_sync_state())
-
-    def distribute_copy_profit(self, bot_type, profit_pct, exit_price):
-        if not hasattr(self, "copy_subscribers") or not self.copy_subscribers or exit_price <= 0:
-            return
-        for sub in list(self.copy_subscribers):
-            if sub.get("botType") == bot_type:
-                positions = sub.get("activePositions", [])
-                if not positions:
-                    continue
-                pos_to_close = positions.pop(0)
-                sub["activePositions"] = positions
-                sub["activeSlots"] = len(positions)
-                invested = float(pos_to_close.get("invested", 10.0))
-                sol_amt = float(pos_to_close.get("solAmount", 0.0))
-                                gross = sol_amt * exit_price
-                fee = gross * self.taker_fee_pct
-                owner_fee = round(max(0.0, fee - (gross * self.dex_actual_fee_pct)), 6)
-                self.owner_fee_pool = round(self.owner_fee_pool + owner_fee, 6)
-                net_ret = gross - fee
-                gross_profit = round(net_ret - invested, 4)
-                owner_share = round(gross_profit * 0.10, 4) if gross_profit > 0 else 0.0
-                if owner_share > 0:
-                    self.owner_profit_5pct_pool = round(self.owner_profit_5pct_pool + owner_share, 6)
-                    asyncio.create_task(self.db_save_global_div_state())
-                profit = round(gross_profit - owner_share, 4)
-                sub_w = str(sub.get("wallet") or "").lower()
-                sub["availableReserve"] = round(float(sub.get("availableReserve", 0.0)) + invested, 2)
-                sub["realizedPnl"] = round(float(sub.get("realizedPnl", 0.0)) + profit, 4)
-                if sub_w:
-                    self.wallet_manual_pnl[sub_w] = round(self.wallet_manual_pnl.get(sub_w, 0.0) + profit, 4)
-                    self.recalc_manual_balance(sub_w)
-                t_rec = {
-                    "orderId": "COPY_EXIT_" + str(uuid.uuid4())[:6],
-                    "wallet": sub_w,
-                    "side": "SELL",
-                    "price": round(exit_price, 2),
-                    "solAmount": round(sol_amt, 4),
-                    "fee": round(fee, 4),
-                    "profit": profit,
-                    "realizedPnl": profit,
-                    "execType": f"COPY_{bot_type}_PROFIT",
-                    "timestamp": datetime.now(timezone.utc).isoformat()
-                }
-                self.manual_trades_history.insert(0, t_rec)
-                self.manual_trades_history = self.manual_trades_history[:200]
-                upd_label = f"COPY|{bot_type}|{sub.get('slotsAllowed', 1)}|{sub['realizedPnl']}|{sub_w}"
-                db_t_rec = dict(t_rec)
-                db_t_rec["execType"] = f"COPY_{bot_type}_PROFIT|{sub_w}"
-                asyncio.create_task(self.db_save_buy({
-                    "id": sub.get("id"),
-                    "round": 0,
-                    "subTrade": 0,
-                    "label": upd_label,
-                    "entryPrice": float(sub.get("entryPrice", exit_price)),
-                    "solAmount": 0.0,
-                    "invested": float(sub.get("totalCapital", 10.0)),
-                    "isMacro": False,
-                    "targetPrice": 0.0
-                }, db_t_rec))
-                if pos_to_close.get("posId"):
-                    asyncio.create_task(self.db_save_sell_individual(pos_to_close.get("posId"), db_t_rec))
-                else:
-                    asyncio.create_task(self.db_save_engine_trade(db_t_rec))
-                asyncio.create_task(self.db_sync_state())
-
-    def execute_manual_sell(self, pos_id=None, sell_amount_sol=0.0, wallet_addr=""):
-        w_low = str(wallet_addr or self.connected_wallet_address or "").lower().strip()
-        if not w_low or len(self.wallet_active_positions) == 0 or self.live_price <= 0:
-            return
-
-        target_positions = []
-        if pos_id:
-            for p in list(self.wallet_active_positions):
-                if p.get("id") == pos_id and str(p.get("wallet") or "").lower() == w_low:
-                    target_positions.append(p)
-                    break
-        else:
-            target_positions = [p for p in list(self.wallet_active_positions) if p.get("solAmount", 0) > 0 and str(p.get("wallet") or "").lower() == w_low]
-
-        if len(target_positions) == 0:
-            return
-
-        total_sol = sum(p.get("solAmount", 0.0) for p in target_positions)
-        total_invested = sum(p.get("invested", 0.0) for p in target_positions)
-
-        if sell_amount_sol > 0 and sell_amount_sol < total_sol:
-            sold_sol = sell_amount_sol
-            cost_basis = total_invested * (sold_sol / total_sol)
-        else:
-            sold_sol = total_sol
-            cost_basis = total_invested
-
-        if sold_sol <= 0:
-            return
-
-        gross_value = sold_sol * self.live_price
-        fee = gross_value * self.taker_fee_pct
-        self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (gross_value * self.dex_actual_fee_pct)), 6)
-        net_value = gross_value - fee
-        user_net_profit = round(net_value - cost_basis, 4)
-
-        if pos_id:
-            self.wallet_active_positions = [p for p in self.wallet_active_positions if p.get("id") != pos_id]
-        elif sold_sol >= total_sol:
-            self.wallet_active_positions = [p for p in self.wallet_active_positions if str(p.get("wallet") or "").lower() != w_low]
-        else:
-            rem_sol = round(total_sol - sold_sol, 4)
-            rem_inv = round(total_invested - cost_basis, 2)
-            self.wallet_active_positions = [p for p in self.wallet_active_positions if str(p.get("wallet") or "").lower() != w_low]
-            if rem_sol > 0:
-                rem_pos = {
-                    "id": "MAN_" + str(uuid.uuid4())[:6],
-                    "wallet": w_low,
-                    "round": 0,
-                    "subTrade": 0,
-                    "label": "WALLET REMAINING HOLDING",
-                    "side": "BUY",
-                    "entryPrice": round(rem_inv / rem_sol, 2) if rem_sol > 0 else round(self.live_price, 2),
-                    "solAmount": rem_sol,
-                    "invested": rem_inv,
-                    "orderType": "MARKET",
-                    "isManualWallet": True,
-                    "status": "FILLED",
-                    "timestamp": datetime.now(timezone.utc).isoformat()
-                }
-                self.wallet_active_positions.append(rem_pos)
-                db_rem = dict(rem_pos)
-                db_rem["label"] = f"WALLET REMAINING HOLDING|{w_low}"
-                asyncio.create_task(self.db_save_buy(db_rem, {
-                    "order_id": rem_pos["id"],
-                    "side": "BUY",
-                    "price": rem_pos["entryPrice"],
-                    "sol_amount": rem_sol,
-                    "fee": 0.0,
-                    "profit": 0.0,
-                    "round": 0,
-                    "exec_type": f"PARTIAL_REMAINDER|{w_low}"
-                }))
-
-        self.wallet_manual_pnl[w_low] = round(self.wallet_manual_pnl.get(w_low, 0.0) + user_net_profit, 4)
-        self.recalc_manual_balance(w_low)
-
-        t_record = {
-            "orderId": "MAN_S_" + (str(pos_id) if pos_id else str(uuid.uuid4())[:6]),
-            "wallet": w_low,
-            "side": "SELL",
-            "price": round(self.live_price, 2),
-            "solAmount": round(sold_sol, 4),
-            "fee": round(fee, 4),
-            "profit": round(user_net_profit, 4),
-            "realizedPnl": round(user_net_profit, 4),
-            "execType": "MARKET_SELL_FILLED",
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-        self.manual_trades_history.insert(0, t_record)
-        self.manual_trades_history = self.manual_trades_history[:200]
-        db_t_rec = dict(t_record)
-        db_t_rec["execType"] = f"MARKET_SELL_FILLED|{w_low}"
-        if pos_id:
-            asyncio.create_task(self.db_save_sell_individual(pos_id, db_t_rec))
-        else:
-            for p in target_positions:
-                asyncio.create_task(self.db_save_sell_individual(p.get("id"), db_t_rec))
-        asyncio.create_task(manager.broadcast(""))
-
-    async def create_advanced_order(self, ord_data):
-        w_low = str(ord_data.get("walletAddress") or self.connected_wallet_address or "").lower().strip()
-        if not w_low:
-            return
-        pos_id = ord_data.get("posId") or ord_data.get("id")
-        action = ord_data.get("action", "")
-
-        if action == "CANCEL_ORDER" or ord_data.get("cancel"):
-            if pos_id and str(pos_id).startswith("ATL_"):
-                self.cancel_auto_loop_slot(pos_id, w_low)
-                await self.db_sync_state()
-                await manager.broadcast("")
-                return
-            if pos_id == "ALL":
-                self.cancel_auto_loop_slot("ALL", w_low)
-                for p in list(self.wallet_open_orders):
-                    if str(p.get("wallet") or "").lower() != w_low:
-                        continue
-                    o_id_cur = str(p.get("id"))
-                    if p.get("side") != "BUY":
-                        r_sol = float(p.get("solAmount", 0.0))
-                        r_inv = float(p.get("invested", 0.0))
-                        if r_sol > 0:
-                            revert_pos = {
-                                "id": "MAN_" + str(uuid.uuid4())[:6],
-                                "wallet": w_low,
-                                "round": 0,
-                                "subTrade": 0,
-                                "label": "WALLET REVERTED HOLDING",
-                                "side": "BUY",
-                                "entryPrice": round(r_inv / r_sol, 2) if r_sol > 0 else round(self.live_price, 2),
-                                "solAmount": r_sol,
-                                "invested": r_inv,
-                                "orderType": "MARKET",
-                                "isManualWallet": True,
-                                "status": "FILLED",
-                                "timestamp": datetime.now(timezone.utc).isoformat()
-                            }
-                            self.wallet_active_positions.append(revert_pos)
-                            db_rev = dict(revert_pos)
-                            db_rev["label"] = f"WALLET REVERTED HOLDING|{w_low}"
-                            asyncio.create_task(self.db_save_buy(db_rev, {"order_id": revert_pos["id"], "side": "BUY", "price": revert_pos["entryPrice"], "sol_amount": r_sol, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": f"CANCEL_REVERT|{w_low}"}))
-                    self.wallet_open_orders.remove(p)
-                    asyncio.create_task(self.db_save_sell_individual(o_id_cur, {"order_id": o_id_cur + "_CANCEL", "side": "CANCEL", "price": 0.0, "sol_amount": 0.0, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": "CANCELLED"}))
-                self.recalc_manual_balance(w_low)
-                await self.db_sync_state()
-                await manager.broadcast("")
-                return
-            for p in list(self.wallet_open_orders):
-                if p.get("id") == pos_id and str(p.get("wallet") or "").lower() == w_low:
-                    if p.get("side") != "BUY":
-                        r_sol = float(p.get("solAmount", 0.0))
-                        r_inv = float(p.get("invested", 0.0))
-                        if r_sol > 0:
-                            revert_pos = {
-                                "id": "MAN_" + str(uuid.uuid4())[:6],
-                                "wallet": w_low,
-                                "round": 0,
-                                "subTrade": 0,
-                                "label": "WALLET REVERTED HOLDING",
-                                "side": "BUY",
-                                "entryPrice": round(r_inv / r_sol, 2) if r_sol > 0 else round(self.live_price, 2),
-                                "solAmount": r_sol,
-                                "invested": r_inv,
-                                "orderType": "MARKET",
-                                "isManualWallet": True,
-                                "status": "FILLED",
-                                "timestamp": datetime.now(timezone.utc).isoformat()
-                            }
-                            self.wallet_active_positions.append(revert_pos)
-                            db_rev = dict(revert_pos)
-                            db_rev["label"] = f"WALLET REVERTED HOLDING|{w_low}"
-                            asyncio.create_task(self.db_save_buy(db_rev, {"order_id": revert_pos["id"], "side": "BUY", "price": revert_pos["entryPrice"], "sol_amount": r_sol, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": f"CANCEL_REVERT|{w_low}"}))
-                    self.wallet_open_orders.remove(p)
-                    self.recalc_manual_balance(w_low)
-                    asyncio.create_task(self.db_save_sell_individual(pos_id, {"order_id": pos_id + "_CANCEL", "side": "CANCEL", "price": 0.0, "sol_amount": 0.0, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": "CANCELLED"}))
-                    asyncio.create_task(manager.broadcast(""))
-                    return
-            return
-
-        if pos_id:
-            if str(pos_id).startswith("ATL_"):
-                for loop in list(self.auto_loops):
-                    if loop.get("id") == pos_id and str(loop.get("wallet") or "").lower() == w_low:
-                        sold_sol = float(loop.get("solBought", 0.0))
-                        inv_amt = float(loop.get("usdtAmount", 0.0))
-                        if sold_sol > 0:
-                            gross = sold_sol * self.live_price
-                            fee = gross * self.taker_fee_pct
-                            net_ret = gross - fee
-                            pnl = round(net_ret - inv_amt, 4)
-                            self.wallet_manual_pnl[w_low] = round(self.wallet_manual_pnl.get(w_low, 0.0) + pnl, 4)
-                            t_rec = {
-                                "orderId": str(pos_id) + "_MC",
-                                "wallet": w_low,
-                                "side": "SELL",
-                                "price": round(self.live_price, 2),
-                                "solAmount": round(sold_sol, 4),
-                                "fee": round(fee, 4),
-                                "profit": pnl,
-                                "realizedPnl": pnl,
-                                "execType": "AUTO_LOOP_MARKET_CLOSE",
-                                "timestamp": datetime.now(timezone.utc).isoformat()
-                            }
-                            self.manual_trades_history.insert(0, t_rec)
-                            self.manual_trades_history = self.manual_trades_history[:200]
-                            db_t_rec = dict(t_rec)
-                            db_t_rec["execType"] = f"AUTO_LOOP_MARKET_CLOSE|{w_low}"
-                            asyncio.create_task(self.db_save_sell_individual(pos_id, db_t_rec))
-                        else:
-                            asyncio.create_task(self.db_save_sell_individual(pos_id, {
-                                "order_id": str(pos_id) + "_CANCEL",
-                                "side": "CANCEL",
-                                "price": round(self.live_price, 2),
-                                "sol_amount": 0.0,
-                                "fee": 0.0,
-                                "profit": 0.0,
-                                "round": 0,
-                                "exec_type": "AUTO_LOOP_CANCELED"
-                            }))
-                        self.auto_loops.remove(loop)
-                        self.recalc_manual_balance(w_low)
-                        await manager.broadcast("")
-                        return
-            for p in list(self.wallet_active_positions):
-                if p.get("id") == pos_id and str(p.get("wallet") or "").lower() == w_low:
-                    self.execute_manual_sell(pos_id=pos_id, wallet_addr=w_low)
-                    return
-            for p in list(self.wallet_open_orders):
-                if p.get("id") == pos_id and str(p.get("wallet") or "").lower() == w_low:
-                    if p.get("side") != "BUY":
-                        r_sol = float(p.get("solAmount", 0.0))
-                        r_inv = float(p.get("invested", 0.0))
-                        if r_sol > 0:
-                            revert_pos = {
-                                "id": "MAN_" + str(uuid.uuid4())[:6],
-                                "wallet": w_low,
-                                "round": 0,
-                                "subTrade": 0,
-                                "label": "WALLET REVERTED HOLDING",
-                                "side": "BUY",
-                                "entryPrice": round(r_inv / r_sol, 2) if r_sol > 0 else round(self.live_price, 2),
-                                "solAmount": r_sol,
-                                "invested": r_inv,
-                                "orderType": "MARKET",
-                                "isManualWallet": True,
-                                "status": "FILLED",
-                                "timestamp": datetime.now(timezone.utc).isoformat()
-                            }
-                            self.wallet_active_positions.append(revert_pos)
-                            db_rev = dict(revert_pos)
-                            db_rev["label"] = f"WALLET REVERTED HOLDING|{w_low}"
-                            asyncio.create_task(self.db_save_buy(db_rev, {"order_id": revert_pos["id"], "side": "BUY", "price": revert_pos["entryPrice"], "sol_amount": r_sol, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": f"CANCEL_REVERT|{w_low}"}))
-                    self.wallet_open_orders.remove(p)
-                    self.recalc_manual_balance(w_low)
-                    asyncio.create_task(self.db_save_sell_individual(pos_id, {"order_id": pos_id + "_CANCEL", "side": "CANCEL", "price": 0.0, "sol_amount": 0.0, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": "CANCELLED"}))
-                    await manager.broadcast("")
-                    return
-            return
-
-        o_type = str(ord_data.get("orderType", "MARKET")).upper().replace(" ", "_")
-        side = str(ord_data.get("side", "BUY")).upper()
-        amt = float(ord_data.get("amount", 0.0))
-        price = float(ord_data.get("price", 0.0))
-        cb_pct = float(ord_data.get("callbackPct", 1.0))
-        o_id = ord_data.get("orderId") or ("ORD_" + str(uuid.uuid4())[:6])
-
-        if o_type == "MARKET":
-            if side == "BUY":
-                self.execute_manual_buy(amt, "MARKET", self.live_price, w_low)
-            else:
-                req_pos_id = ord_data.get("posId")
-                self.execute_manual_sell(pos_id=req_pos_id, sell_amount_sol=amt, wallet_addr=w_low)
-            return
-
-        initial_cur_p = round(self.live_price, 2)
-        trig_target_p = round(float(ord_data.get("stopPrice", 0.0)), 2)
-        raw_limit_p = round(float(ord_data.get("limitPrice", price)), 2)
-        if o_type in ["TRAILING_STOP", "TRAILING"] and price <= 0:
-            price = initial_cur_p
-        elif o_type == "TRIGGER" and price <= 0 and trig_target_p > 0:
-            price = trig_target_p
-            raw_limit_p = 0.0
-        elif o_type in ["TP_SL", "TP/SL", "OCO"] and price <= 0:
-            price = raw_limit_p if raw_limit_p > 0 else trig_target_p
-        exact_order_price = round(price, 2)
-
-        if side == "BUY":
-            avail_bal = float(self.wallet_manual_balance.get(w_low, self.wallet_usdt_map.get(w_low, 0.0)))
-            if avail_bal < amt or amt <= 0 or exact_order_price <= 0:
-                return
-            sol_qty = round(amt / exact_order_price, 4)
-            inv_amt = amt
-        else:
-            if exact_order_price <= 0 and trig_target_p <= 0:
-                return
-            sol_qty = float(ord_data.get("solQuantity", 0.0))
-            if sol_qty <= 0:
-                sol_qty = amt
-            user_pos_list = [p for p in list(self.wallet_active_positions) if str(p.get("wallet") or "").lower() == w_low]
-            total_avail_sol = sum(float(p.get("solAmount", 0.0)) for p in user_pos_list)
-            if sol_qty <= 0 or total_avail_sol <= 0:
-                return
-            if round(sol_qty, 4) > round(total_avail_sol, 4):
-                sol_qty = round(total_avail_sol, 4)
-            rem_to_lock = sol_qty
-            actual_cost_basis = 0.0
-            for p in user_pos_list:
-                p_sol = float(p.get("solAmount", 0.0))
-                p_inv = float(p.get("invested", 0.0))
-                if p_sol <= rem_to_lock:
-                    rem_to_lock -= p_sol
-                    actual_cost_basis += p_inv
-                    self.wallet_active_positions.remove(p)
-                    asyncio.create_task(self.db_save_sell_individual(p.get("id"), {"order_id": o_id, "side": "LOCK", "price": exact_order_price, "sol_amount": p_sol, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": "LOCKED_FOR_SELL"}))
-                else:
-                    ratio = rem_to_lock / p_sol
-                    part_inv = round(p_inv * ratio, 2)
-                    actual_cost_basis += part_inv
-                    p["solAmount"] = round(p_sol - rem_to_lock, 4)
-                    p["invested"] = round(p_inv - part_inv, 2)
-                    db_p = dict(p)
-                    db_p["label"] = f"{p.get('label', 'WALLET BUY')}|{w_low}"
-                    asyncio.create_task(self.db_save_buy(db_p, {"order_id": str(p.get("id")) + "_SPLIT", "side": "BUY", "price": p.get("entryPrice", exact_order_price), "sol_amount": p["solAmount"], "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": "PARTIAL_LOCK_UPD"}))
-                    rem_to_lock = 0.0
-                if rem_to_lock <= 0:
-                    break
-            inv_amt = round(actual_cost_basis, 2)
-
-        user_target_p = float(ord_data.get("price", exact_order_price))
-        if user_target_p <= 0:
-            user_target_p = initial_cur_p
-        init_act_p = user_target_p if o_type in ["TRAILING_STOP", "TRAILING"] else initial_cur_p
-        is_act_init = True if (o_type in ["TRAILING_STOP", "TRAILING"] and float(ord_data.get("price", 0.0)) <= 0) else False
-        exec_limit_p = raw_limit_p
-        trig_dir = "BELOW" if trig_target_p <= initial_cur_p else "ABOVE"
-
-        order_obj = {
-            "id": o_id,
-            "orderId": o_id,
-            "wallet": w_low,
-            "orderType": o_type,
-            "side": side,
-            "amount": float(inv_amt) if side == "BUY" else float(sol_qty),
-            "solAmount": round(float(sol_qty), 4),
-            "invested": round(float(inv_amt), 2),
-            "price": exact_order_price,
-            "entryPrice": exact_order_price,
-            "activationPrice": init_act_p,
-            "isActivated": is_act_init,
-            "stopPrice": trig_target_p,
-            "limitPrice": exec_limit_p,
-            "triggerDirection": trig_dir,
-            "callbackPct": cb_pct,
-            "peakTracked": init_act_p,
-            "lowestTracked": init_act_p,
-            "status": "OPEN",
-            "statusText": f"{o_type} {side} @ ${exact_order_price}",
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-
-        self.wallet_open_orders.insert(0, order_obj)
-        self.recalc_manual_balance(w_low)
-        lbl_meta = f"ORD|{o_type}|{side}|{cb_pct}|{init_act_p}|{trig_target_p}|{exec_limit_p}|{1 if is_act_init else 0}|{w_low}"
-        pos_ord_record = {
-            "id": o_id,
-            "round": 0,
-            "subTrade": 0,
-            "label": lbl_meta,
-            "entryPrice": exact_order_price,
-            "solAmount": float(sol_qty),
-            "invested": float(inv_amt),
-            "isMacro": False,
-            "targetPrice": trig_target_p if trig_target_p > 0 else exact_order_price
-        }
-        asyncio.create_task(self.db_save_buy(pos_ord_record, {
-            "order_id": o_id,
-            "side": side,
-            "price": exact_order_price,
-            "sol_amount": float(sol_qty),
-            "fee": 0.0,
-            "profit": 0.0,
-            "round": 0,
-            "exec_type": f"OPEN_{o_type}"
-        }))
-        await self.db_sync_state()
-        await manager.broadcast("")
-
-    def create_auto_loop_order(self, usdt_amt, buy_trigger, buy_cb, sell_trigger, sell_cb, auto_repeat=True, slot_id=None, wallet_addr=""):
-        w_low = str(wallet_addr or self.connected_wallet_address or "").lower().strip()
-        if not w_low or usdt_amt <= 0 or buy_trigger <= 0 or sell_trigger <= 0:
-            return
-
-        if slot_id:
-            for loop in self.auto_loops:
-                if loop["id"] == slot_id and str(loop.get("wallet") or "").lower() == w_low:
-                    loop["buyTrigger"] = float(buy_trigger)
-                    loop["buyCallbackPct"] = float(buy_cb)
-                    loop["sellTrigger"] = float(sell_trigger)
-                    loop["sellCallbackPct"] = float(sell_cb)
-                    loop["autoRepeat"] = bool(auto_repeat)
-                    loop["status"] = f"UPDATED (BUY ${round(float(buy_trigger), 2)} / SELL ${round(float(sell_trigger), 2)})"
-                    rep_flag = "1" if loop["autoRepeat"] else "0"
-                    upd_label = f"ATL|{buy_cb}|{sell_cb}|{rep_flag}|{loop.get('stage', 'WAITING_BUY_TRIGGER')}|{buy_trigger}|{sell_trigger}|{loop.get('peakTracked', 0.0)}|{w_low}"
-                    asyncio.create_task(self.db_save_buy({
-                        "id": loop["id"],
-                        "round": 0,
-                        "subTrade": 0,
-                        "label": upd_label,
-                        "entryPrice": float(buy_trigger),
-                        "solAmount": float(loop.get("solBought", 0.0)),
-                        "invested": float(loop.get("usdtAmount", 0.0)),
-                        "isMacro": False,
-                        "targetPrice": float(sell_trigger)
-                    }, {
-                        "order_id": loop["id"] + "_EDIT",
-                        "side": "EDIT",
-                        "price": float(buy_trigger),
-                        "sol_amount": 0.0,
-                        "fee": 0.0,
-                        "profit": 0.0,
-                        "round": 0,
-                        "exec_type": "LOOP_EDITED"
-                    }))
-                    asyncio.create_task(manager.broadcast(""))
-                    return
-
-        user_loops = [a for a in self.auto_loops if str(a.get("wallet") or "").lower() == w_low]
-        if len(user_loops) >= 10:
-            return
-        avail_bal = float(self.wallet_manual_balance.get(w_low, self.wallet_usdt_map.get(w_low, 0.0)))
-        if round(avail_bal, 2) < round(usdt_amt, 2):
-            return
-
-        usdt_amt = round(min(avail_bal, usdt_amt), 2)
-        loop_id = str(slot_id) if slot_id else ("ATL_" + str(uuid.uuid4())[:6])
-        rep_val = "1" if auto_repeat else "0"
-        lbl_meta = f"ATL|{buy_cb}|{sell_cb}|{rep_val}|WAITING_BUY_TRIGGER|{buy_trigger}|{sell_trigger}|0.0|{w_low}"
-        new_loop = {
-            "id": loop_id,
-            "wallet": w_low,
-            "usdtAmount": float(usdt_amt),
-            "buyTrigger": float(buy_trigger),
-            "buyCallbackPct": float(buy_cb),
-            "sellTrigger": float(sell_trigger),
-            "sellCallbackPct": float(sell_cb),
-            "autoRepeat": bool(auto_repeat),
-            "stage": "WAITING_BUY_TRIGGER",
-            "solBought": 0.0,
-            "buyExecutedPrice": 0.0,
-            "lowestTracked": 0.0,
-            "peakTracked": float(sell_trigger),
-            "profitRealized": 0.0,
-            "status": "ARMED (WAITING BUY)"
-        }
-        self.auto_loops.append(new_loop)
-        self.recalc_manual_balance(w_low)
-        pos_record = {
-            "id": loop_id,
-            "round": 0,
-            "subTrade": 0,
-            "label": lbl_meta,
-            "entryPrice": float(buy_trigger),
-            "solAmount": 0.0,
-            "invested": float(usdt_amt),
-            "isMacro": False,
-            "targetPrice": float(sell_trigger)
-        }
-        asyncio.create_task(self.db_save_buy(pos_record, {
-            "order_id": loop_id,
-            "side": "AUTO_LOOP_OPEN",
-            "price": buy_trigger,
-            "sol_amount": 0.0,
-            "fee": 0.0,
-            "profit": 0.0,
-            "round": 0,
-            "exec_type": "OPEN_LOOP_PENDING"
-        }))
-        asyncio.create_task(manager.broadcast(""))
-
-    def cancel_auto_loop_slot(self, slot_id, wallet_addr=""):
-        w_low = str(wallet_addr or self.connected_wallet_address or "").lower().strip()
-        if not w_low:
-            return
-        for loop in list(self.auto_loops):
-            if (loop["id"] == slot_id or slot_id == "ALL") and str(loop.get("wallet") or "").lower() == w_low:
-                target_id = loop["id"]
-                sold_sol = float(loop.get("solBought", 0.0))
-                inv_amt = float(loop.get("usdtAmount", 0.0))
-                if sold_sol <= 0:
-                    self.auto_loops.remove(loop)
-                    self.recalc_manual_balance(w_low)
-                    asyncio.create_task(self.db_save_sell_individual(target_id, {
-                        "order_id": target_id + "_CANCEL",
-                        "side": "CANCEL",
-                        "price": round(self.live_price, 2),
-                        "sol_amount": 0.0,
-                        "fee": 0.0,
-                        "profit": 0.0,
-                        "round": 0,
-                        "exec_type": "AUTO_LOOP_CANCELED"
-                    }))
-                else:
-                    gross = sold_sol * self.live_price
-                    fee = gross * self.taker_fee_pct
-                    self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (gross * self.dex_actual_fee_pct)), 6)
-                    net_ret = gross - fee
-                    pnl = round(net_ret - inv_amt, 4)
-                    self.wallet_manual_pnl[w_low] = round(self.wallet_manual_pnl.get(w_low, 0.0) + pnl, 4)
-                    self.auto_loops.remove(loop)
-                    self.recalc_manual_balance(w_low)
-                    t_rec = {
-                        "orderId": str(target_id) + "_MC",
-                        "wallet": w_low,
-                        "side": "SELL",
-                        "price": round(self.live_price, 2),
-                        "solAmount": round(sold_sol, 4),
-                        "fee": round(fee, 4),
-                        "profit": pnl,
-                        "realizedPnl": pnl,
-                        "execType": "AUTO_LOOP_MARKET_CLOSE",
-                        "timestamp": datetime.now(timezone.utc).isoformat()
-                    }
-                    self.manual_trades_history.insert(0, t_rec)
-                    self.manual_trades_history = self.manual_trades_history[:200]
-                    db_t_rec = dict(t_rec)
-                    db_t_rec["execType"] = f"AUTO_LOOP_MARKET_CLOSE|{w_low}"
-                    asyncio.create_task(self.db_save_sell_individual(target_id, db_t_rec))
-
-    def run_auto_trailing_loop_tick(self):
-        if not self.auto_loops or self.live_price <= 0:
-            return
-
-        for ord in list(self.auto_loops):
-            w_low = str(ord.get("wallet") or "").lower()
-            stg = ord.get("stage", "WAITING_BUY_TRIGGER")
-
-            if stg == "WAITING_BUY_TRIGGER":
-                if self.live_price <= ord["buyTrigger"]:
-                    ord["stage"] = "TRAILING_BUY"
-                    ord["lowestTracked"] = self.live_price
-                    ord["status"] = f"TRAILING DIP (LOW: ${round(self.live_price, 2)})"
-                    asyncio.create_task(manager.broadcast(""))
-
-            elif stg == "TRAILING_BUY":
-                if "lowestTracked" not in ord or ord["lowestTracked"] <= 0 or self.live_price < ord["lowestTracked"]:
-                    ord["lowestTracked"] = self.live_price
-                cb_pct = float(ord.get("buyCallbackPct", 0.01))
-                cb_target = ord["lowestTracked"] * (1.0 + (cb_pct / 100.0))
-                if self.live_price >= cb_target:
-                    invest_amt = float(ord["usdtAmount"])
-                    fee = invest_amt * self.taker_fee_pct
-                    self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (invest_amt * self.dex_actual_fee_pct)), 6)
-                    sol_qty = (invest_amt - fee) / self.live_price
-                    ord["solBought"] = sol_qty
-                    ord["buyExecutedPrice"] = self.live_price
-                    ord["stage"] = "WAITING_SELL_TRIGGER"
-                    ord["peakTracked"] = float(ord["sellTrigger"])
-                    ord["status"] = f"BOUGHT @ ${round(self.live_price, 2)} - TARGET ${round(ord['sellTrigger'], 2)}"
-                    rep_flag = "1" if ord.get("autoRepeat", True) else "0"
-                    upd_label = f"ATL|{ord['buyCallbackPct']}|{ord['sellCallbackPct']}|{rep_flag}|WAITING_SELL_TRIGGER|{ord['buyTrigger']}|{ord['sellTrigger']}|0.0|{w_low}"
-                    t_rec = {
-                        "orderId": ord["id"] + "_B",
-                        "wallet": w_low,
-                        "side": "AUTO_LOOP_BUY",
-                        "price": round(self.live_price, 2),
-                        "solAmount": round(sol_qty, 4),
-                        "fee": round(fee, 4),
-                        "profit": 0.0,
-                        "execType": "AUTO_TRAILING_LOOP",
-                        "timestamp": datetime.now(timezone.utc).isoformat()
-                    }
-                    self.manual_trades_history.insert(0, t_rec)
-                    db_t_rec = dict(t_rec)
-                    db_t_rec["execType"] = f"AUTO_TRAILING_LOOP|{w_low}"
-                    asyncio.create_task(self.db_save_buy({
-                        "id": ord["id"],
-                        "round": 0,
-                        "subTrade": 0,
-                        "label": upd_label,
-                        "entryPrice": round(self.live_price, 2),
-                        "solAmount": round(sol_qty, 4),
-                        "invested": round(invest_amt, 2),
-                        "isMacro": False,
-                        "targetPrice": float(ord["sellTrigger"])
-                    }, db_t_rec))
-                    asyncio.create_task(self.db_sync_state())
-                    asyncio.create_task(manager.broadcast(""))
-
-            elif stg == "WAITING_SELL_TRIGGER":
-                if self.live_price >= ord["sellTrigger"]:
-                    ord["stage"] = "TRAILING_SELL"
-                    ord["peakTracked"] = self.live_price
-                    ord["status"] = f"TRAILING PROFIT (HIGH: ${round(self.live_price, 2)})"
-                    rep_flag = "1" if ord.get("autoRepeat", True) else "0"
-                    upd_label = f"ATL|{ord['buyCallbackPct']}|{ord['sellCallbackPct']}|{rep_flag}|TRAILING_SELL|{ord['buyTrigger']}|{ord['sellTrigger']}|{self.live_price}|{w_low}"
-                    asyncio.create_task(self.db_save_buy({
-                        "id": ord["id"],
-                        "round": 0,
-                        "subTrade": 0,
-                        "label": upd_label,
-                        "entryPrice": float(ord.get("buyExecutedPrice", ord["sellTrigger"])),
-                        "solAmount": float(ord.get("solBought", 0.0)),
-                        "invested": float(ord.get("usdtAmount", 0.0)),
-                        "isMacro": False,
-                        "targetPrice": float(ord["sellTrigger"])
-                    }, {"order_id": ord["id"] + "_TRL", "side": "TRAIL", "price": round(self.live_price, 2), "sol_amount": 0.0, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": "TRAIL"}))
-                    asyncio.create_task(manager.broadcast(""))
-
-            elif stg == "TRAILING_SELL":
-                if self.live_price > ord.get("peakTracked", self.live_price):
-                    ord["peakTracked"] = self.live_price
-
-                s_cb_pct = float(ord.get("sellCallbackPct", 0.01))
-                pullback_trigger = ord["peakTracked"] * (1.0 - (s_cb_pct / 100.0))
-
-                if self.live_price <= pullback_trigger:
-                    sold_sol = float(ord["solBought"])
-                    if sold_sol <= 0:
-                        continue
-                    gross = sold_sol * self.live_price
-                    fee = gross * self.taker_fee_pct
-                    net_ret = gross - fee
-                    profit = round(net_ret - ord["usdtAmount"], 4)
-                    if w_low:
-                        self.wallet_manual_pnl[w_low] = round(self.wallet_manual_pnl.get(w_low, 0.0) + profit, 4)
-                    ord["profitRealized"] = profit
-
-                    t_rec = {
-                        "orderId": ord["id"] + "_S",
-                        "wallet": w_low,
-                        "side": "SELL",
-                        "price": round(self.live_price, 2),
-                        "solAmount": round(sold_sol, 4),
-                        "fee": round(fee, 4),
-                        "profit": profit,
-                        "realizedPnl": profit,
-                        "execType": "AUTO_TRAILING_LOOP_EXIT",
-                        "timestamp": datetime.now(timezone.utc).isoformat()
-                    }
-                    self.manual_trades_history.insert(0, t_rec)
-                    db_t_rec = dict(t_rec)
-                    db_t_rec["execType"] = f"AUTO_TRAILING_LOOP_EXIT|{w_low}"
-                    if not ord.get("autoRepeat", True):
-                        asyncio.create_task(self.db_save_sell_individual(ord["id"], db_t_rec))
-                    else:
-                        asyncio.create_task(self.db_save_engine_trade(db_t_rec))
-
-                    if ord.get("autoRepeat", True):
-                        self.auto_loops.remove(ord)
-                        self.recalc_manual_balance(w_low)
-                        avail_now = float(self.wallet_manual_balance.get(w_low, 0.0))
-                        rearm_amt = min(float(ord["usdtAmount"]), avail_now)
-                        if rearm_amt >= 5.0:
-                            ord["usdtAmount"] = round(rearm_amt, 2)
-                            ord["stage"] = "WAITING_BUY_TRIGGER"
-                            ord["solBought"] = 0.0
-                            ord["buyExecutedPrice"] = 0.0
-                            ord["lowestTracked"] = 0.0
-                            ord["peakTracked"] = float(ord["sellTrigger"])
-                            ord["status"] = f"LOOP REARMED (WAITING BUY @ ${round(ord['buyTrigger'], 2)})"
-                            self.auto_loops.append(ord)
-                            self.recalc_manual_balance(w_low)
-                            rep_flag = "1"
-                            upd_label = f"ATL|{ord['buyCallbackPct']}|{ord['sellCallbackPct']}|{rep_flag}|WAITING_BUY_TRIGGER|{ord['buyTrigger']}|{ord['sellTrigger']}|0.0|{w_low}"
-                            asyncio.create_task(self.db_save_buy({
-                                "id": ord["id"],
-                                "round": 0,
-                                "subTrade": 0,
-                                "label": upd_label,
-                                "entryPrice": float(ord["buyTrigger"]),
-                                "solAmount": 0.0,
-                                "invested": float(ord["usdtAmount"]),
-                                "isMacro": False,
-                                "targetPrice": float(ord["sellTrigger"])
-                            }, {
-                                "order_id": ord["id"] + "_REARM",
-                                "side": "REARM",
-                                "price": float(ord["buyTrigger"]),
-                                "sol_amount": 0.0,
-                                "fee": 0.0,
-                                "profit": 0.0,
-                                "round": 0,
-                                "exec_type": "LOOP_REARMED"
-                            }))
-                        else:
-                            asyncio.create_task(self.db_save_sell_individual(ord["id"], {
-                                "order_id": ord["id"] + "_CLOSE",
-                                "side": "CANCEL",
-                                "price": round(self.live_price, 2),
-                                "sol_amount": 0.0,
-                                "fee": 0.0,
-                                "profit": 0.0,
-                                "round": 0,
-                                "exec_type": "AUTO_LOOP_CANCELED"
-                            }))
-                        asyncio.create_task(manager.broadcast(""))
-                    else:
-                        if ord in self.auto_loops:
-                            self.auto_loops.remove(ord)
-                        self.recalc_manual_balance(w_low)
-                        asyncio.create_task(manager.broadcast(""))
-
-                    asyncio.create_task(self.db_sync_state())
-    def execute_sell_individual(self, pos, force=False):
-        pos_id = pos["id"]
-        sol_amt = pos["solAmount"]
-        invested = pos["invested"]
-        sold_value = sol_amt * self.live_price
-        fee = sold_value * self.taker_fee_pct
-        net_return = sold_value - fee
-        gross_profit = net_return - invested
-        if not force and gross_profit < max(0.001, round(invested * 0.0002, 4)):
-            return
-        self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (sold_value * self.dex_actual_fee_pct)), 6)
-        asyncio.create_task(self.dispatch_dex_swap(False, sol_amt, max(0.0, fee - (sold_value * self.dex_actual_fee_pct))))
-        profit = self.apply_profit_split(gross_profit)
-        user_return = invested + profit
-
-        r_num = pos.get("round", self.active_round)
-        borrowed_donor = pos.get("borrowedFrom", 0)
-
-        if borrowed_donor > 0:
-            self.home_round_spent[borrowed_donor] = max(0.0, round(self.home_round_spent.get(borrowed_donor, 0.0) - invested, 2))
-            self.home_round_borrowed[r_num] = max(0.0, round(self.home_round_borrowed.get(r_num, 0.0) - invested, 2))
-        else:
-            self.home_round_spent[r_num] = max(0.0, round(self.home_round_spent.get(r_num, 0.0) - invested, 2))
-
-        if r_num == 8 and borrowed_donor > 0:
-            self.macro_profit_vault = round(self.macro_profit_vault + profit, 4)
-
-        self.usdt_balance = round(self.usdt_balance + user_return, 2)
-        self.realized_pnl = round(self.realized_pnl + profit, 4)
-        self.spot_realized_pnl = round(self.spot_realized_pnl + profit, 4)
-
-        if self.round_trades_done.get(r_num, 0) > 0:
-            self.round_trades_done[r_num] -= 1
-        self.sub_trade_count = len([p for p in self.active_positions if not p.get("isMacro", False) and p["id"] != pos_id])
-        self.active_positions = [p for p in self.active_positions if p["id"] != pos_id]
-        rem_reg = [p for p in self.active_positions if not p.get("isMacro", False)]
-        if not rem_reg:
-            self.ts_high = 0.0
-            self.ts_low = 0.0
-            self.ts_stage = "1.0%"
-        else:
-            self.ts_high = max(float(p.get("ts_high", 0.0)) for p in rem_reg)
-            self.ts_low = max(float(p.get("ts_low", 0.0)) for p in rem_reg)
-        self.home_last_ref_price = self.live_price
-        self.sync_portfolio_totals()
-
-        trade_record = {
-            "orderId": pos_id + "_S",
-            "side": "SELL",
-            "price": round(self.live_price, 2),
-            "solAmount": round(sol_amt, 4),
-            "fee": round(fee, 4),
-            "profit": round(profit, 4),
-            "realizedPnl": round(profit, 4),
-            "round": r_num,
-            "execType": "SPOT_DCA_EXIT",
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-        self.trades_history.insert(0, trade_record)
-        self.trades_history = self.trades_history[:200]
-        self.spot_trades_history.insert(0, trade_record)
-        self.spot_trades_history = self.spot_trades_history[:200]
-        p_pct = (profit / invested) * 100.0 if invested > 0 else 0.0
-        self.distribute_copy_profit("VELOCITY_DCA", p_pct, self.live_price)
-        asyncio.create_task(self.db_save_sell_individual(pos_id, {
-            "order_id": pos_id + "_S",
-            "side": "SELL",
-            "price": round(self.live_price, 2),
-            "sol_amount": round(sol_amt, 4),
-            "fee": round(fee, 4),
-            "profit": round(profit, 4),
-            "round": r_num,
-            "exec_type": "INDIVIDUAL_PROFIT_EXIT"
-        }))
-
-    def execute_hyper_buy(self):
-        min_ord = self.get_min_order_size()
-        if self.is_paused or self.total_user_capital < 300.0 or self.usdt_balance < min_ord or self.live_price <= 0:
-            return
-        if self.active_round in [9, 10]:
-            return
-
-        self.sync_phase_and_round()
-        h_round = self.active_round
-        cfg = self.get_bot_slot_allocation("HYPER")
-        max_allowed_slots = cfg["slots"]
-
-        if len(self.hyper_positions) >= max_allowed_slots or self.hyper_round_trades_done.get(h_round, 0) >= max_allowed_slots:
-            return
-
-        total_pool_budget = cfg["bot_fund"]
-        target_size = min(self.usdt_balance, max(min_ord, cfg["size"]))
-        borrowed_donor = 0
-        is_macro_hold = False
-        allowed, borrowed_donor = self.allocate_round_budget(self.hyper_round_spent, self.hyper_round_borrowed, h_round, target_size, total_pool_budget)
-        if not allowed:
-            return
-
-        fee = target_size * self.taker_fee_pct
-        self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (target_size * self.dex_actual_fee_pct)), 6)
-        asyncio.create_task(self.dispatch_dex_swap(True, target_size, max(0.0, fee - (target_size * self.dex_actual_fee_pct))))
-        net_invest = target_size - fee
-        sol_amt = net_invest / self.live_price
-        self.usdt_balance = round(self.usdt_balance - target_size, 2)
-        self.hyper_pool_balance = self.usdt_balance
-        self.hyper_round_trades_done[h_round] = self.hyper_round_trades_done.get(h_round, 0) + 1
-        pos_id = "HYPER_" + str(uuid.uuid4())[:6]
-
-        if borrowed_donor > 0:
-            lbl_text = f"HYPER TITAN R{h_round} (LOAN R{borrowed_donor} #{self.hyper_round_trades_done[h_round]})"
-        else:
-            lbl_text = f"HYPER TITAN R{h_round} (#{self.hyper_round_trades_done[h_round]})"
-
-        pos = {
-            "id": pos_id,
-            "round": h_round,
-            "subTrade": self.hyper_round_trades_done[h_round],
-            "label": lbl_text,
-            "entryPrice": round(self.live_price, 2),
-            "solAmount": round(sol_amt, 4),
-            "invested": round(target_size, 2),
-            "isMacro": is_macro_hold,
-            "borrowedFrom": borrowed_donor,
-            "ts_high": round(self.live_price, 2),
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-        self.hyper_positions.append(pos)
-        self.trigger_copy_buy("HYPER_TITAN", self.live_price)
-        self.hyper_last_ref_price = self.live_price
-        self.hyper_tb_active = False
-        self.hyper_tb_lowest = 0.0
-        self.sync_portfolio_totals()
-        t_record = {
-            "orderId": pos_id + "_B",
-            "side": "BUY",
-            "price": round(self.live_price, 2),
-            "solAmount": round(sol_amt, 4),
-            "fee": round(fee, 4),
-            "profit": 0.0,
-            "round": h_round,
-            "execType": "HYPER_TITAN_ENTRY",
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-        self.trades_history.insert(0, t_record)
-        self.trades_history = self.trades_history[:200]
-        self.hyper_trades_history.insert(0, t_record)
-        self.hyper_trades_history = self.hyper_trades_history[:200]
-        self.scalp_trades_history.insert(0, t_record)
-        self.scalp_trades_history = self.scalp_trades_history[:200]
-        asyncio.create_task(self.db_save_buy(pos, t_record))
-
-    def execute_hyper_sell(self, pos, force=False):
-        pos_id = pos["id"]
-        sol_amt = float(pos["solAmount"])
-        invested = float(pos["invested"])
-        gross_val = sol_amt * self.live_price
-        fee = gross_val * self.taker_fee_pct
-        net_return = gross_val - fee
-        gross_profit = net_return - invested
-        if not force and gross_profit < max(0.001, round(invested * 0.0002, 4)):
-            return
-        self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (gross_val * self.dex_actual_fee_pct)), 6)
-        asyncio.create_task(self.dispatch_dex_swap(False, sol_amt, max(0.0, fee - (gross_val * self.dex_actual_fee_pct))))
-        profit = self.apply_profit_split(gross_profit)
-        user_return = invested + profit
-
-        h_round = pos.get("round", 1)
-        borrowed_donor = pos.get("borrowedFrom", 0)
-
-        if borrowed_donor > 0:
-            self.hyper_round_spent[borrowed_donor] = max(0.0, round(self.hyper_round_spent.get(borrowed_donor, 0.0) - invested, 2))
-            self.hyper_round_borrowed[h_round] = max(0.0, round(self.hyper_round_borrowed.get(h_round, 0.0) - invested, 2))
-        else:
-            self.hyper_round_spent[h_round] = max(0.0, round(self.hyper_round_spent.get(h_round, 0.0) - invested, 2))
-
-        if h_round == 8 and borrowed_donor > 0:
-            self.hyper_macro_profit_vault = round(self.hyper_macro_profit_vault + profit, 4)
-
-        self.usdt_balance = round(self.usdt_balance + user_return, 2)
-        self.hyper_pool_balance = self.usdt_balance
-        self.realized_pnl = round(self.realized_pnl + profit, 4)
-        self.hyper_realized_pnl = round(self.hyper_realized_pnl + profit, 4)
-        self.hyper_total_trades += 1
-
-        if self.hyper_round_trades_done.get(h_round, 0) > 0:
-            self.hyper_round_trades_done[h_round] -= 1
-        self.hyper_positions = [p for p in self.hyper_positions if p["id"] != pos_id]
-        self.hyper_last_ref_price = self.live_price
-        self.sync_portfolio_totals()
-        h_pct = (profit / invested) * 100.0 if invested > 0 else 0.0
-        self.distribute_copy_profit("HYPER_TITAN", h_pct, self.live_price)
-        trade_record = {
-            "orderId": pos_id + "_S",
-            "side": "SELL",
-            "price": round(self.live_price, 2),
-            "solAmount": round(sol_amt, 4),
-            "fee": round(fee, 4),
-            "profit": round(profit, 4),
-            "realizedPnl": round(profit, 4),
-            "round": h_round,
-            "execType": "HYPER_TITAN_EXIT",
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-        self.trades_history.insert(0, trade_record)
-        self.trades_history = self.trades_history[:200]
-        self.hyper_trades_history.insert(0, trade_record)
-        self.hyper_trades_history = self.hyper_trades_history[:200]
-        self.scalp_trades_history.insert(0, trade_record)
-        self.scalp_trades_history = self.scalp_trades_history[:200]
-        asyncio.create_task(self.db_save_sell_individual(pos_id, trade_record))
-
-    def run_hyper_titan_tick(self):
-        if self.is_paused or self.total_user_capital < 300.0 or self.live_price <= 0:
-            return
-        min_ord = self.get_min_order_size()
-        cfg = self.get_bot_slot_allocation("HYPER")
-
-        for pos in list(self.hyper_positions):
-            entry_p = float(pos["entryPrice"])
-            current_p = float(self.live_price)
-            if current_p > entry_p:
-                if "ts_high" not in pos or current_p > float(pos.get("ts_high", entry_p)):
-                    pos["ts_high"] = round(current_p, 2)
-                peak = float(pos["ts_high"])
-                gain_pct = (peak - entry_p) / entry_p
-                t_mult = getattr(self, "quant_trail_mult", 1.0)
-                pb_pct = (0.0038 if gain_pct >= 0.0320 else (0.0028 if gain_pct >= 0.0210 else (0.0020 if gain_pct >= 0.0120 else 0.0))) * t_mult
-                if pb_pct > 0.0:
-                    stop_lvl = max(round(entry_p * 1.0085, 2), round(peak * (1.0 - pb_pct), 2))
-                    if current_p <= stop_lvl:
-                        self.execute_hyper_sell(pos)
-
-        if self.usdt_balance < min_ord or len(self.hyper_positions) >= cfg["slots"]:
-            self.hyper_tb_active = False
-            return
-
-        if len(self.hyper_positions) == 0:
-            self.hyper_tb_active = False
-            self.hyper_tb_lowest = 0.0
-            self.execute_hyper_buy()
-            return
-        ref_p = min(float(p["entryPrice"]) for p in self.hyper_positions)
-        self.hyper_last_ref_price = ref_p
-        req_dip = round((1.30 if self.whale_dump_alert else 0.90) * getattr(self, "quant_dip_mult", 1.0), 3)
-
-        dip_usd = ref_p - self.live_price
-        if dip_usd >= req_dip:
-            if not self.hyper_tb_active:
-                self.hyper_tb_active = True
-                self.hyper_tb_lowest = self.live_price
-            else:
-                if self.live_price < self.hyper_tb_lowest:
-                    self.hyper_tb_lowest = self.live_price
-                if self.live_price >= (self.hyper_tb_lowest * 1.0015):
-                    self.hyper_tb_active = False
-                    self.hyper_tb_lowest = 0.0
-                    self.execute_hyper_buy()
-        else:
-            self.hyper_tb_active = False
-
-    
-
-    
-
-    def execute_micro_buy(self):
-        min_ord = self.get_min_order_size()
-        if self.is_paused or self.usdt_balance < min_ord or self.live_price <= 0:
-            return
-        if self.active_round in [9, 10]:
-            return
-        self.sync_phase_and_round()
-        m_round = self.active_round
-        cfg = self.get_bot_slot_allocation("MICRO")
-        if self.total_user_capital < 24.0:
-            return
-        max_allowed_slots = cfg["slots"]
-
-        if len(self.micro_positions) >= max_allowed_slots or self.micro_round_trades_done.get(m_round, 0) >= max_allowed_slots:
-            return
-
-        total_pool_budget = cfg["bot_fund"]
-        target_size = min(self.usdt_balance, max(min_ord, cfg["size"]))
-        borrowed_donor = 0
-        is_macro_hold = False
-        allowed, borrowed_donor = self.allocate_round_budget(self.micro_round_spent, self.micro_round_borrowed, m_round, target_size, total_pool_budget)
-        if not allowed:
-            return
-
-        invest_target = target_size
-
-        fee = invest_target * self.taker_fee_pct
-        self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (invest_target * self.dex_actual_fee_pct)), 6)
-        asyncio.create_task(self.dispatch_dex_swap(True, invest_target, max(0.0, fee - (invest_target * self.dex_actual_fee_pct))))
-        net_invest = invest_target - fee
-        sol_amt = net_invest / self.live_price
-        self.usdt_balance = round(self.usdt_balance - invest_target, 2)
-        self.micro_round_trades_done[m_round] = self.micro_round_trades_done.get(m_round, 0) + 1
-        pos_id = "M_" + str(uuid.uuid4())[:6]
-
-        if borrowed_donor > 0:
-            lbl_text = f"APEX VELOCITY R{m_round} (LOAN R{borrowed_donor} #{self.micro_round_trades_done[m_round]})"
-        else:
-            lbl_text = f"APEX VELOCITY R{m_round} (#{self.micro_round_trades_done[m_round]})"
-
-        pos = {
-            "id": pos_id,
-            "round": m_round,
-            "subTrade": self.micro_round_trades_done[m_round],
-            "label": lbl_text,
-            "entryPrice": round(self.live_price, 2),
-            "solAmount": round(sol_amt, 4),
-            "invested": round(invest_target, 2),
-            "isMacro": is_macro_hold,
-            "borrowedFrom": borrowed_donor,
-            "ts_high": round(self.live_price, 2),
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-        self.micro_positions.append(pos)
-        self.trigger_copy_buy("APEX_SCALPER", self.live_price)
-        self.micro_last_ref_price = self.live_price
-        self.micro_tb_active = False
-        self.micro_tb_lowest = 0.0
-        self.sync_portfolio_totals()
-        t_record = {
-            "orderId": pos_id + "_B",
-            "side": "BUY",
-            "price": round(self.live_price, 2),
-            "solAmount": round(sol_amt, 4),
-            "fee": round(fee, 4),
-            "profit": 0.0,
-            "round": m_round,
-            "execType": "MICRO_SCALP_ENTRY",
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-        self.trades_history.insert(0, t_record)
-        self.trades_history = self.trades_history[:200]
-        self.micro_trades_history.insert(0, t_record)
-        self.micro_trades_history = self.micro_trades_history[:200]
-        self.scalp_trades_history.insert(0, t_record)
-        self.scalp_trades_history = self.scalp_trades_history[:200]
-        asyncio.create_task(self.db_save_buy(pos, t_record))
-
-    def execute_micro_sell(self, pos, force=False):
-        pos_id = pos["id"]
-        sol_amt = pos["solAmount"]
-        invested = pos["invested"]
-        gross_val = sol_amt * self.live_price
-        fee = gross_val * self.taker_fee_pct
-        net_return = gross_val - fee
-        gross_profit = net_return - invested
-        if not force and gross_profit < max(0.001, round(invested * 0.0002, 4)):
-            return
-        self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (gross_val * self.dex_actual_fee_pct)), 6)
-        asyncio.create_task(self.dispatch_dex_swap(False, sol_amt, max(0.0, fee - (gross_val * self.dex_actual_fee_pct))))
-        profit = self.apply_profit_split(gross_profit)
-        user_return = invested + profit
-
-        m_round = pos.get("round", 1)
-        borrowed_donor = pos.get("borrowedFrom", 0)
-
-        if borrowed_donor > 0:
-            self.micro_round_spent[borrowed_donor] = max(0.0, round(self.micro_round_spent.get(borrowed_donor, 0.0) - invested, 2))
-            self.micro_round_borrowed[m_round] = max(0.0, round(self.micro_round_borrowed.get(m_round, 0.0) - invested, 2))
-        else:
-            self.micro_round_spent[m_round] = max(0.0, round(self.micro_round_spent.get(m_round, 0.0) - invested, 2))
-
-        if m_round == 8 and borrowed_donor > 0:
-            self.micro_macro_profit_vault = round(self.micro_macro_profit_vault + profit, 4)
-
-        self.usdt_balance = round(self.usdt_balance + user_return, 2)
-        self.realized_pnl = round(self.realized_pnl + profit, 4)
-        self.micro_realized_pnl = round(self.micro_realized_pnl + profit, 4)
-        self.micro_total_trades += 1
-
-        if self.micro_round_trades_done.get(m_round, 0) > 0:
-            self.micro_round_trades_done[m_round] -= 1
-        self.micro_positions = [p for p in self.micro_positions if p["id"] != pos_id]
-        self.micro_last_ref_price = self.live_price
-        self.sync_portfolio_totals()
-        m_pct = (profit / invested) * 100.0 if invested > 0 else 0.0
-        self.distribute_copy_profit("APEX_SCALPER", m_pct, self.live_price)
-        trade_record = {
-            "orderId": pos_id + "_S",
-            "side": "SELL",
-            "price": round(self.live_price, 2),
-            "solAmount": round(sol_amt, 4),
-            "fee": round(fee, 4),
-            "profit": round(profit, 4),
-            "realizedPnl": round(profit, 4),
-            "round": m_round,
-            "execType": "MICRO_SCALP_EXIT",
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-        self.trades_history.insert(0, trade_record)
-        self.trades_history = self.trades_history[:200]
-        self.micro_trades_history.insert(0, trade_record)
-        self.micro_trades_history = self.micro_trades_history[:200]
-        self.scalp_trades_history.insert(0, trade_record)
-        self.scalp_trades_history = self.scalp_trades_history[:200]
-        asyncio.create_task(self.db_save_sell_individual(pos_id, {
-            "order_id": pos_id + "_S",
-            "side": "SELL",
-            "price": round(self.live_price, 2),
-            "sol_amount": round(sol_amt, 4),
-            "fee": round(fee, 4),
-            "profit": round(profit, 4),
-            "round": m_round,
-            "exec_type": "MICRO_SCALP_EXIT"
-        }))
-
-    def run_micro_scalper_tick(self):
-        if self.is_paused or self.total_user_capital < 24.0 or self.live_price <= 0:
-            return
-        min_ord = self.get_min_order_size()
-        cfg = self.get_bot_slot_allocation("MICRO")
-
-        for pos in list(self.micro_positions):
-            entry_p = float(pos["entryPrice"])
-            current_p = float(self.live_price)
-            if current_p > entry_p:
-                if "ts_high" not in pos or current_p > float(pos.get("ts_high", entry_p)):
-                    pos["ts_high"] = round(current_p, 2)
-                peak = float(pos["ts_high"])
-                gain_pct = (peak - entry_p) / entry_p
-                t_mult = getattr(self, "quant_trail_mult", 1.0)
-                pb_pct = (0.0022 if gain_pct >= 0.0150 else (0.0018 if gain_pct >= 0.0095 else (0.0012 if gain_pct >= 0.0055 else 0.0))) * t_mult
-                if pb_pct > 0.0:
-                    stop_lvl = max(round(entry_p * 1.0040, 2), round(peak * (1.0 - pb_pct), 2))
-                    if current_p <= stop_lvl:
-                        self.execute_micro_sell(pos)
-
-        if self.usdt_balance < min_ord or len(self.micro_positions) >= cfg["slots"]:
-            self.micro_tb_active = False
-            return
-
-        if len(self.micro_positions) == 0:
-            self.micro_tb_active = False
-            self.micro_tb_lowest = 0.0
-            self.execute_micro_buy()
-            return
-        ref_p = min(float(p["entryPrice"]) for p in self.micro_positions)
-        self.micro_last_ref_price = ref_p
-        req_dip = round((0.35 if self.whale_dump_alert else 0.20) * getattr(self, "quant_dip_mult", 1.0), 3)
-
-        dip_usd = ref_p - self.live_price
-        if dip_usd >= req_dip:
-            if not self.micro_tb_active:
-                self.micro_tb_active = True
-                self.micro_tb_lowest = self.live_price
-            else:
-                if self.live_price < self.micro_tb_lowest:
-                    self.micro_tb_lowest = self.live_price
-                if self.live_price >= (self.micro_tb_lowest * 1.0005):
-                    self.micro_tb_active = False
-                    self.micro_tb_lowest = 0.0
-                    self.execute_micro_buy()
-        else:
-            self.micro_tb_active = False
-
-    
-
-    def execute_killer2_buy(self):
-        min_ord = self.get_min_order_size()
-        if self.is_paused or self.usdt_balance < min_ord or self.live_price <= 0:
-            return
-        if self.active_round in [9, 10]:
-            return
-        self.sync_phase_and_round()
-        k_round = self.active_round
-        cfg = self.get_bot_slot_allocation("KILLER2")
-        if self.total_user_capital < 48.0:
-            return
-        max_allowed_slots = cfg["slots"]
-
-        if len(self.killer2_positions) >= max_allowed_slots or self.killer2_round_trades_done.get(k_round, 0) >= max_allowed_slots:
-            return
-
-        total_pool_budget = cfg["bot_fund"]
-        target_size = min(self.usdt_balance, max(min_ord, cfg["size"]))
-        borrowed_donor = 0
-        is_macro_hold = False
-        allowed, borrowed_donor = self.allocate_round_budget(self.killer2_round_spent, self.killer2_round_borrowed, k_round, target_size, total_pool_budget)
-        if not allowed:
-            return
-
-        invest_target = target_size
-
-        fee = invest_target * self.taker_fee_pct
-        self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (invest_target * self.dex_actual_fee_pct)), 6)
-        asyncio.create_task(self.dispatch_dex_swap(True, invest_target, max(0.0, fee - (invest_target * self.dex_actual_fee_pct))))
-        net_invest = invest_target - fee
-        sol_amt = net_invest / self.live_price
-        self.usdt_balance = round(self.usdt_balance - invest_target, 2)
-        self.killer2_round_trades_done[k_round] = self.killer2_round_trades_done.get(k_round, 0) + 1
-        pos_id = "K2_" + str(uuid.uuid4())[:6]
-
-        if borrowed_donor > 0:
-            lbl_text = f"QUANTUM PULSE R{k_round} (LOAN R{borrowed_donor} #{self.killer2_round_trades_done[k_round]})"
-        else:
-            lbl_text = f"QUANTUM PULSE R{k_round} (#{self.killer2_round_trades_done[k_round]})"
-
-        pos = {
-            "id": pos_id,
-            "round": k_round,
-            "subTrade": self.killer2_round_trades_done[k_round],
-            "label": lbl_text,
-            "entryPrice": round(self.live_price, 2),
-            "solAmount": round(sol_amt, 4),
-            "invested": round(invest_target, 2),
-            "isMacro": is_macro_hold,
-            "borrowedFrom": borrowed_donor,
-            "ts_high": round(self.live_price, 2),
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-        self.killer2_positions.append(pos)
-        self.trigger_copy_buy("QUANTUM_PULSE", self.live_price)
-        self.killer2_last_ref_price = self.live_price
-        self.killer2_tb_active = False
-        self.killer2_tb_lowest = 0.0
-        self.sync_portfolio_totals()
-        t_record = {
-            "orderId": pos_id + "_B",
-            "side": "BUY",
-            "price": round(self.live_price, 2),
-            "solAmount": round(sol_amt, 4),
-            "fee": round(fee, 4),
-            "profit": 0.0,
-            "round": k_round,
-            "execType": "KILLER2_SCALP_ENTRY",
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-        self.trades_history.insert(0, t_record)
-        self.trades_history = self.trades_history[:200]
-        self.killer2_trades_history.insert(0, t_record)
-        self.killer2_trades_history = self.killer2_trades_history[:200]
-        self.scalp_trades_history.insert(0, t_record)
-        self.scalp_trades_history = self.scalp_trades_history[:200]
-        asyncio.create_task(self.db_save_buy(pos, t_record))
-
-    def execute_killer2_sell(self, pos, force=False):
-        pos_id = pos["id"]
-        sol_amt = pos["solAmount"]
-        invested = pos["invested"]
-        gross_val = sol_amt * self.live_price
-        fee = gross_val * self.taker_fee_pct
-        net_return = gross_val - fee
-        gross_profit = net_return - invested
-        if not force and gross_profit < max(0.001, round(invested * 0.0002, 4)):
-            return
-        self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (gross_val * self.dex_actual_fee_pct)), 6)
-        asyncio.create_task(self.dispatch_dex_swap(False, sol_amt, max(0.0, fee - (gross_val * self.dex_actual_fee_pct))))
-        profit = self.apply_profit_split(gross_profit)
-        user_return = invested + profit
-
-        k_round = pos.get("round", 1)
-        borrowed_donor = pos.get("borrowedFrom", 0)
-
-        if borrowed_donor > 0:
-            self.killer2_round_spent[borrowed_donor] = max(0.0, round(self.killer2_round_spent.get(borrowed_donor, 0.0) - invested, 2))
-            self.killer2_round_borrowed[k_round] = max(0.0, round(self.killer2_round_borrowed.get(k_round, 0.0) - invested, 2))
-        else:
-            self.killer2_round_spent[k_round] = max(0.0, round(self.killer2_round_spent.get(k_round, 0.0) - invested, 2))
-
-        if k_round == 8 and borrowed_donor > 0:
-            self.killer2_macro_profit_vault = round(self.killer2_macro_profit_vault + profit, 4)
-
-        self.usdt_balance = round(self.usdt_balance + user_return, 2)
-        self.realized_pnl = round(self.realized_pnl + profit, 4)
-        self.killer2_realized_pnl = round(self.killer2_realized_pnl + profit, 4)
-        self.killer2_total_trades += 1
-
-        if self.killer2_round_trades_done.get(k_round, 0) > 0:
-            self.killer2_round_trades_done[k_round] -= 1
-        self.killer2_positions = [p for p in self.killer2_positions if p["id"] != pos_id]
-        self.killer2_last_ref_price = self.live_price
-        self.sync_portfolio_totals()
-        k2_pct = (profit / invested) * 100.0 if invested > 0 else 0.0
-        self.distribute_copy_profit("QUANTUM_PULSE", k2_pct, self.live_price)
-        trade_record = {
-            "orderId": pos_id + "_S",
-            "side": "SELL",
-            "price": round(self.live_price, 2),
-            "solAmount": round(sol_amt, 4),
-            "fee": round(fee, 4),
-            "profit": round(profit, 4),
-            "realizedPnl": round(profit, 4),
-            "round": k_round,
-            "execType": "KILLER2_SCALP_EXIT",
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-        self.trades_history.insert(0, trade_record)
-        self.trades_history = self.trades_history[:200]
-        self.killer2_trades_history.insert(0, trade_record)
-        self.killer2_trades_history = self.killer2_trades_history[:200]
-        self.scalp_trades_history.insert(0, trade_record)
-        self.scalp_trades_history = self.scalp_trades_history[:200]
-        asyncio.create_task(self.db_save_sell_individual(pos_id, {
-            "order_id": pos_id + "_S",
-            "side": "SELL",
-            "price": round(self.live_price, 2),
-            "sol_amount": round(sol_amt, 4),
-            "fee": round(fee, 4),
-            "profit": round(profit, 4),
-            "round": k_round,
-            "exec_type": "KILLER2_SCALP_EXIT"
-        }))
-
-    def run_killer2_scalper_tick(self):
-        if self.is_paused or self.total_user_capital < 48.0 or self.live_price <= 0:
-            return
-        min_ord = self.get_min_order_size()
-        cfg = self.get_bot_slot_allocation("KILLER2")
-
-        for pos in list(self.killer2_positions):
-            entry_p = float(pos["entryPrice"])
-            current_p = float(self.live_price)
-            if current_p > entry_p:
-                if "ts_high" not in pos or current_p > float(pos.get("ts_high", entry_p)):
-                    pos["ts_high"] = round(current_p, 2)
-                peak = float(pos["ts_high"])
-                gain_pct = (peak - entry_p) / entry_p
-                t_mult = getattr(self, "quant_trail_mult", 1.0)
-                pb_pct = (0.0026 if gain_pct >= 0.0210 else (0.0020 if gain_pct >= 0.0130 else (0.0014 if gain_pct >= 0.0075 else 0.0))) * t_mult
-                if pb_pct > 0.0:
-                    stop_lvl = max(round(entry_p * 1.0052, 2), round(peak * (1.0 - pb_pct), 2))
-                    if current_p <= stop_lvl:
-                        self.execute_killer2_sell(pos)
-
-        if self.usdt_balance < min_ord or len(self.killer2_positions) >= cfg["slots"]:
-            self.killer2_tb_active = False
-            return
-
-        if len(self.killer2_positions) == 0:
-            self.killer2_tb_active = False
-            self.killer2_tb_lowest = 0.0
-            self.execute_killer2_buy()
-            return
-        ref_p = min(float(p["entryPrice"]) for p in self.killer2_positions)
-        self.killer2_last_ref_price = ref_p
-        req_dip = round((0.50 if self.whale_dump_alert else 0.30) * getattr(self, "quant_dip_mult", 1.0), 3)
-
-        dip_usd = ref_p - self.live_price
-        if dip_usd >= req_dip:
-            if not self.killer2_tb_active:
-                self.killer2_tb_active = True
-                self.killer2_tb_lowest = self.live_price
-            else:
-                if self.live_price < self.killer2_tb_lowest:
-                    self.killer2_tb_lowest = self.live_price
-                if self.live_price >= (self.killer2_tb_lowest * 1.0008):
-                    self.killer2_tb_active = False
-                    self.killer2_tb_lowest = 0.0
-                    self.execute_killer2_buy()
-        else:
-            self.killer2_tb_active = False
-
-    
-
-    def execute_killer3_buy(self):
-        min_ord = self.get_min_order_size()
-        if self.is_paused or self.usdt_balance < min_ord or self.live_price <= 0:
-            return
-        if self.active_round in [9, 10]:
-            return
-        self.sync_phase_and_round()
-        k_round = self.active_round
-        cfg = self.get_bot_slot_allocation("KILLER3")
-        if self.total_user_capital < 80.0:
-            return
-        max_allowed_slots = cfg["slots"]
-
-        if len(self.killer3_positions) >= max_allowed_slots or self.killer3_round_trades_done.get(k_round, 0) >= max_allowed_slots:
-            return
-
-        total_pool_budget = cfg["bot_fund"]
-        target_size = min(self.usdt_balance, max(min_ord, cfg["size"]))
-        borrowed_donor = 0
-        is_macro_hold = False
-        allowed, borrowed_donor = self.allocate_round_budget(self.killer3_round_spent, self.killer3_round_borrowed, k_round, target_size, total_pool_budget)
-        if not allowed:
-            return
-
-        invest_target = target_size
-
-        fee = invest_target * self.taker_fee_pct
-        self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (invest_target * self.dex_actual_fee_pct)), 6)
-        asyncio.create_task(self.dispatch_dex_swap(True, invest_target, max(0.0, fee - (invest_target * self.dex_actual_fee_pct))))
-        net_invest = invest_target - fee
-        sol_amt = net_invest / self.live_price
-        self.usdt_balance = round(self.usdt_balance - invest_target, 2)
-        self.killer3_round_trades_done[k_round] = self.killer3_round_trades_done.get(k_round, 0) + 1
-        pos_id = "K3_" + str(uuid.uuid4())[:6]
-
-        if borrowed_donor > 0:
-            lbl_text = f"TITAN ABYSS R{k_round} (LOAN R{borrowed_donor} #{self.killer3_round_trades_done[k_round]})"
-        else:
-            lbl_text = f"TITAN ABYSS R{k_round} (#{self.killer3_round_trades_done[k_round]})"
-
-        pos = {
-            "id": pos_id,
-            "round": k_round,
-            "subTrade": self.killer3_round_trades_done[k_round],
-            "label": lbl_text,
-            "entryPrice": round(self.live_price, 2),
-            "solAmount": round(sol_amt, 4),
-            "invested": round(invest_target, 2),
-            "isMacro": is_macro_hold,
-            "borrowedFrom": borrowed_donor,
-            "ts_high": round(self.live_price, 2),
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-        self.killer3_positions.append(pos)
-        self.trigger_copy_buy("TITAN_ABYSS", self.live_price)
-        self.killer3_last_ref_price = self.live_price
-        self.killer3_tb_active = False
-        self.killer3_tb_lowest = 0.0
-        self.sync_portfolio_totals()
-        t_record = {
-            "orderId": pos_id + "_B",
-            "side": "BUY",
-            "price": round(self.live_price, 2),
-            "solAmount": round(sol_amt, 4),
-            "fee": round(fee, 4),
-            "profit": 0.0,
-            "round": k_round,
-            "execType": "KILLER3_SCALP_ENTRY",
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-        self.trades_history.insert(0, t_record)
-        self.trades_history = self.trades_history[:200]
-        self.killer3_trades_history.insert(0, t_record)
-        self.killer3_trades_history = self.killer3_trades_history[:200]
-        self.scalp_trades_history.insert(0, t_record)
-        self.scalp_trades_history = self.scalp_trades_history[:200]
-        asyncio.create_task(self.db_save_buy(pos, t_record))
-
-    def execute_killer3_sell(self, pos, force=False):
-        pos_id = pos["id"]
-        sol_amt = pos["solAmount"]
-        invested = pos["invested"]
-        gross_val = sol_amt * self.live_price
-        fee = gross_val * self.taker_fee_pct
-        net_return = gross_val - fee
-        gross_profit = net_return - invested
-        if not force and gross_profit < max(0.001, round(invested * 0.0002, 4)):
-            return
-        self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (gross_val * self.dex_actual_fee_pct)), 6)
-        asyncio.create_task(self.dispatch_dex_swap(False, sol_amt, max(0.0, fee - (gross_val * self.dex_actual_fee_pct))))
-        profit = self.apply_profit_split(gross_profit)
-        user_return = invested + profit
-
-        k_round = pos.get("round", 1)
-        borrowed_donor = pos.get("borrowedFrom", 0)
-
-        if borrowed_donor > 0:
-            self.killer3_round_spent[borrowed_donor] = max(0.0, round(self.killer3_round_spent.get(borrowed_donor, 0.0) - invested, 2))
-            self.killer3_round_borrowed[k_round] = max(0.0, round(self.killer3_round_borrowed.get(k_round, 0.0) - invested, 2))
-        else:
-            self.killer3_round_spent[k_round] = max(0.0, round(self.killer3_round_spent.get(k_round, 0.0) - invested, 2))
-
-        if k_round == 8 and borrowed_donor > 0:
-            self.killer3_macro_profit_vault = round(self.killer3_macro_profit_vault + profit, 4)
-
-        self.usdt_balance = round(self.usdt_balance + user_return, 2)
-        self.realized_pnl = round(self.realized_pnl + profit, 4)
-        self.killer3_realized_pnl = round(self.killer3_realized_pnl + profit, 4)
-        self.killer3_total_trades += 1
-
-        if self.killer3_round_trades_done.get(k_round, 0) > 0:
-            self.killer3_round_trades_done[k_round] -= 1
-        self.killer3_positions = [p for p in self.killer3_positions if p["id"] != pos_id]
-        self.killer3_last_ref_price = self.live_price
-        self.sync_portfolio_totals()
-        k3_pct = (profit / invested) * 100.0 if invested > 0 else 0.0
-        self.distribute_copy_profit("TITAN_ABYSS", k3_pct, self.live_price)
-        trade_record = {
-            "orderId": pos_id + "_S",
-            "side": "SELL",
-            "price": round(self.live_price, 2),
-            "solAmount": round(sol_amt, 4),
-            "fee": round(fee, 4),
-            "profit": round(profit, 4),
-            "realizedPnl": round(profit, 4),
-            "round": k_round,
-            "execType": "KILLER3_SCALP_EXIT",
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-        self.trades_history.insert(0, trade_record)
-        self.trades_history = self.trades_history[:200]
-        self.killer3_trades_history.insert(0, trade_record)
-        self.killer3_trades_history = self.killer3_trades_history[:200]
-        self.scalp_trades_history.insert(0, trade_record)
-        self.scalp_trades_history = self.scalp_trades_history[:200]
-        asyncio.create_task(self.db_save_sell_individual(pos_id, {
-            "order_id": pos_id + "_S",
-            "side": "SELL",
-            "price": round(self.live_price, 2),
-            "sol_amount": round(sol_amt, 4),
-            "fee": round(fee, 4),
-            "profit": round(profit, 4),
-            "round": k_round,
-            "exec_type": "KILLER3_SCALP_EXIT"
-        }))
-
-    def run_killer3_scalper_tick(self):
-        if self.is_paused or self.total_user_capital < 80.0 or self.live_price <= 0:
-            return
-        min_ord = self.get_min_order_size()
-        cfg = self.get_bot_slot_allocation("KILLER3")
-
-        for pos in list(self.killer3_positions):
-            entry_p = float(pos["entryPrice"])
-            current_p = float(self.live_price)
-            if current_p > entry_p:
-                if "ts_high" not in pos or current_p > float(pos.get("ts_high", entry_p)):
-                    pos["ts_high"] = round(current_p, 2)
-                peak = float(pos["ts_high"])
-                gain_pct = (peak - entry_p) / entry_p
-                t_mult = getattr(self, "quant_trail_mult", 1.0)
-                pb_pct = (0.0032 if gain_pct >= 0.0275 else (0.0025 if gain_pct >= 0.0175 else (0.0018 if gain_pct >= 0.0100 else 0.0))) * t_mult
-                if pb_pct > 0.0:
-                    stop_lvl = max(round(entry_p * 1.0070, 2), round(peak * (1.0 - pb_pct), 2))
-                    if current_p <= stop_lvl:
-                        self.execute_killer3_sell(pos)
-
-        if self.usdt_balance < min_ord or len(self.killer3_positions) >= cfg["slots"]:
-            self.killer3_tb_active = False
-            return
-
-        if len(self.killer3_positions) == 0:
-            self.killer3_tb_active = False
-            self.killer3_tb_lowest = 0.0
-            self.execute_killer3_buy()
-            return
-        ref_p = min(float(p["entryPrice"]) for p in self.killer3_positions)
-        self.killer3_last_ref_price = ref_p
-        req_dip = round((0.90 if self.whale_dump_alert else 0.60) * getattr(self, "quant_dip_mult", 1.0), 3)
-
-        dip_usd = ref_p - self.live_price
-        if dip_usd >= req_dip:
-            if not self.killer3_tb_active:
-                self.killer3_tb_active = True
-                self.killer3_tb_lowest = self.live_price
-            else:
-                if self.live_price < self.killer3_tb_lowest:
-                    self.killer3_tb_lowest = self.live_price
-                if self.live_price >= (self.killer3_tb_lowest * 1.0012):
-                    self.killer3_tb_active = False
-                    self.killer3_tb_lowest = 0.0
-                    self.execute_killer3_buy()
-        else:
-            self.killer3_tb_active = False
-
-    def execute_singularity_buy(self, engine_idx=1):
-        min_ord = self.get_min_order_size()
-        if self.is_paused or self.total_user_capital < 400.0 or self.usdt_balance < min_ord or self.live_price <= 0:
-            return
-        if self.active_round in [9, 10]:
-            return
-
-        self.sync_phase_and_round()
-        cur_rnd = self.active_round
-        cfg = self.get_bot_slot_allocation("SINGULARITY")
-        allowed_slots = cfg["slots"]
-
-        if len(self.singularity_positions) >= allowed_slots or self.singularity_round_trades_done.get(cur_rnd, 0) >= allowed_slots:
-            return
-
-        total_pool_budget = cfg["bot_fund"]
-        target_size = min(self.usdt_balance, max(min_ord, cfg["size"]))
-        borrowed_donor_round = 0
-        is_macro_vault_hold = False
-        allowed, borrowed_donor_round = self.allocate_round_budget(self.singularity_round_spent, self.singularity_round_borrowed, cur_rnd, target_size, total_pool_budget)
-        if not allowed:
-            return
-
-        fee = target_size * self.taker_fee_pct
-        self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (target_size * self.dex_actual_fee_pct)), 6)
-        asyncio.create_task(self.dispatch_dex_swap(True, target_size, max(0.0, fee - (target_size * self.dex_actual_fee_pct))))
-        net_invest = target_size - fee
-        sol_amt = net_invest / self.live_price
-
-        self.usdt_balance = round(self.usdt_balance - target_size, 2)
-        self.singularity_pool_balance = self.usdt_balance
-        self.singularity_round_trades_done[cur_rnd] = self.singularity_round_trades_done.get(cur_rnd, 0) + 1
-        trade_num = self.singularity_round_trades_done[cur_rnd]
-        pos_id = "SNG_" + str(uuid.uuid4())[:6]
-
-        if borrowed_donor_round > 0:
-            pos_label = f"TITAN SINGULARITY R{cur_rnd} (LOAN R{borrowed_donor_round} #{trade_num})"
-        else:
-            pos_label = f"TITAN SINGULARITY R{cur_rnd} (#{trade_num})"
-
-        pos = {
-            "id": pos_id,
-            "round": cur_rnd,
-            "subTrade": trade_num,
-            "label": pos_label,
-            "entryPrice": round(self.live_price, 2),
-            "solAmount": round(sol_amt, 4),
-            "invested": round(target_size, 2),
-            "isMacro": is_macro_vault_hold,
-            "targetPrice": 0.0,
-            "borrowedFrom": borrowed_donor_round,
-            "ts_high": round(self.live_price, 2),
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-
-        self.singularity_positions.append(pos)
-        self.trigger_copy_buy("SINGULARITY", self.live_price)
-        self.singularity_last_ref_price = self.live_price
-        self.singularity_tb_active = False
-        self.singularity_tb_lowest = 0.0
-        self.sync_portfolio_totals()
-
-        t_record = {
-            "orderId": pos_id + "_B",
-            "side": "BUY",
-            "price": round(self.live_price, 2),
-            "solAmount": round(sol_amt, 4),
-            "fee": round(fee, 4),
-            "profit": 0.0,
-            "round": cur_rnd,
-            "execType": "SINGULARITY_SCALP_ENTRY",
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-        self.trades_history.insert(0, t_record)
-        self.trades_history = self.trades_history[:200]
-        self.singularity_trades_history.insert(0, t_record)
-        self.singularity_trades_history = self.singularity_trades_history[:200]
-        self.scalp_trades_history.insert(0, t_record)
-        self.scalp_trades_history = self.scalp_trades_history[:200]
-        asyncio.create_task(self.db_save_buy(pos, t_record))
-
-    def execute_singularity_sell(self, pos, force=False):
-        pos_id = pos["id"]
-        sol_amt = float(pos["solAmount"])
-        invested = float(pos["invested"])
-        r_num = pos.get("round", 1)
-        borrowed_donor = pos.get("borrowedFrom", 0)
-
-        gross_val = sol_amt * self.live_price
-        fee = gross_val * self.taker_fee_pct
-        net_return = gross_val - fee
-        gross_profit = round(net_return - invested, 4)
-        if not force and gross_profit < max(0.001, round(invested * 0.0002, 4)):
-            return
-        self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (gross_val * self.dex_actual_fee_pct)), 6)
-        asyncio.create_task(self.dispatch_dex_swap(False, sol_amt, max(0.0, fee - (gross_val * self.dex_actual_fee_pct))))
-        profit = self.apply_profit_split(gross_profit)
-        user_return = invested + profit
-
-        self.usdt_balance = round(self.usdt_balance + user_return, 2)
-        self.singularity_pool_balance = self.usdt_balance
-        self.realized_pnl = round(self.realized_pnl + profit, 4)
-        self.singularity_realized_pnl = round(self.singularity_realized_pnl + profit, 4)
-        self.singularity_total_trades += 1
-
-        if self.singularity_round_trades_done.get(r_num, 0) > 0:
-            self.singularity_round_trades_done[r_num] -= 1
-
-        if borrowed_donor > 0:
-            self.singularity_round_spent[borrowed_donor] = max(0.0, round(self.singularity_round_spent.get(borrowed_donor, 0.0) - invested, 2))
-            self.singularity_round_borrowed[r_num] = max(0.0, round(self.singularity_round_borrowed.get(r_num, 0.0) - invested, 2))
-        else:
-            self.singularity_round_spent[r_num] = max(0.0, round(self.singularity_round_spent.get(r_num, 0.0) - invested, 2))
-
-        if r_num == 8 and borrowed_donor > 0:
-            self.singularity_macro_profit_vault = round(self.singularity_macro_profit_vault + profit, 4)
-
-        self.singularity_positions = [p for p in self.singularity_positions if p["id"] != pos_id]
-        self.singularity_last_ref_price = self.live_price
-        self.sync_portfolio_totals()
-        sng_pct = (profit / invested) * 100.0 if invested > 0 else 0.0
-        self.distribute_copy_profit("SINGULARITY", sng_pct, self.live_price)
-
-        trade_record = {
-            "orderId": pos_id + "_S",
-            "side": "SELL",
-            "price": round(self.live_price, 2),
-            "solAmount": round(sol_amt, 4),
-            "fee": round(fee, 4),
-            "profit": round(profit, 4),
-            "realizedPnl": round(profit, 4),
-            "round": r_num,
-            "execType": "SINGULARITY_SCALP_EXIT",
-            "timestamp": datetime.now(timezone.utc).isoformat()
-        }
-        self.trades_history.insert(0, trade_record)
-        self.trades_history = self.trades_history[:200]
-        self.singularity_trades_history.insert(0, trade_record)
-        self.singularity_trades_history = self.singularity_trades_history[:200]
-        self.scalp_trades_history.insert(0, trade_record)
-        self.scalp_trades_history = self.scalp_trades_history[:200]
-        asyncio.create_task(self.db_save_sell_individual(pos_id, trade_record))
-
-    def run_singularity_tick(self):
-        if self.is_paused or self.total_user_capital < 400.0 or self.live_price <= 0:
-            return
-        min_ord = self.get_min_order_size()
-        cfg = self.get_bot_slot_allocation("SINGULARITY")
-
-        for pos in list(self.singularity_positions):
-            entry_p = float(pos["entryPrice"])
-            current_p = float(self.live_price)
-            if current_p > entry_p:
-                if "ts_high" not in pos or current_p > float(pos.get("ts_high", entry_p)):
-                    pos["ts_high"] = round(current_p, 2)
-                peak = float(pos["ts_high"])
-                gain_pct = (peak - entry_p) / entry_p
-                t_mult = getattr(self, "quant_trail_mult", 1.0)
-                pb_pct = (0.0042 if gain_pct >= 0.0380 else (0.0032 if gain_pct >= 0.0250 else (0.0024 if gain_pct >= 0.0145 else 0.0))) * t_mult
-                if pb_pct > 0.0:
-                    stop_lvl = max(round(entry_p * 1.0100, 2), round(peak * (1.0 - pb_pct), 2))
-                    if current_p <= stop_lvl:
-                        self.execute_singularity_sell(pos)
-
-        if self.usdt_balance < min_ord or len(self.singularity_positions) >= cfg["slots"]:
-            self.singularity_tb_active = False
-            return
-
-        if len(self.singularity_positions) == 0:
-            self.singularity_tb_active = False
-            self.singularity_tb_lowest = 0.0
-            self.execute_singularity_buy()
-            return
-        ref_p = min(float(p["entryPrice"]) for p in self.singularity_positions)
-        self.singularity_last_ref_price = ref_p
-        req_dip = round((1.60 if self.whale_dump_alert else 1.20) * getattr(self, "quant_dip_mult", 1.0), 3)
-
-        dip_usd = ref_p - self.live_price
-        if dip_usd >= req_dip:
-            if not self.singularity_tb_active:
-                self.singularity_tb_active = True
-                self.singularity_tb_lowest = self.live_price
-            else:
-                if self.live_price < self.singularity_tb_lowest:
-                    self.singularity_tb_lowest = self.live_price
-                if self.live_price >= (self.singularity_tb_lowest * 1.0020):
-                    self.singularity_tb_active = False
-                    self.singularity_tb_lowest = 0.0
-                    self.execute_singularity_buy()
-        else:
-            self.singularity_tb_active = False
-
-    def run_round9_10_pool_tick(self):
-        if self.is_paused or self.live_price <= 0:
-            return
-        cur_p = float(self.live_price)
-        cur_rnd = self.active_round
-
-        for pos in list(self.airdrop_positions):
-            ent = float(pos["entryPrice"])
-            if cur_p > ent:
-                if "ts_high" not in pos or cur_p > float(pos.get("ts_high", ent)):
-                    pos["ts_high"] = round(cur_p, 2)
-                peak = float(pos["ts_high"])
-                gain_pct = (peak - ent) / ent
-                pb_pct = 0.0022 if gain_pct >= 0.0140 else (0.0015 if gain_pct >= 0.0090 else (0.0010 if gain_pct >= 0.0050 else 0.0))
-                if pb_pct > 0.0:
-                    stop_lvl = max(round(ent * 1.0030, 2), round(peak * (1.0 - pb_pct), 2))
-                    if cur_p <= stop_lvl:
-                        sol_amt = float(pos["solAmount"])
-                        inv = float(pos["invested"])
-                        gross = sol_amt * cur_p
-                        fee = gross * self.taker_fee_pct
-                        net_ret = gross - fee
-                        profit = round(net_ret - inv, 4)
-                        if profit >= 0.001:
-                            self.airdrop_5pct_pool = round(self.airdrop_5pct_pool + net_ret, 6)
-                            self.airdrop_positions.remove(pos)
-                            self.airdrop_last_ref_price = cur_p
-                            t_rec = {
-                                "orderId": pos["id"] + "_S",
-                                "side": "SELL",
-                                "price": round(cur_p, 2),
-                                "solAmount": round(sol_amt, 4),
-                                "fee": round(fee, 4),
-                                "profit": profit,
-                                "realizedPnl": profit,
-                                "round": 9,
-                                "execType": "ROUND9_AIRDROP_EXIT",
-                                "timestamp": datetime.now(timezone.utc).isoformat()
-                            }
-                            self.trades_history.insert(0, t_rec)
-                            self.trades_history = self.trades_history[:200]
-                            asyncio.create_task(self.db_save_sell_individual(pos["id"], t_rec))
-                            asyncio.create_task(self.db_save_global_div_state())
-
-        for pos in list(self.charity_positions):
-            ent = float(pos["entryPrice"])
-            if cur_p > ent:
-                if "ts_high" not in pos or cur_p > float(pos.get("ts_high", ent)):
-                    pos["ts_high"] = round(cur_p, 2)
-                peak = float(pos["ts_high"])
-                gain_pct = (peak - ent) / ent
-                pb_pct = 0.0022 if gain_pct >= 0.0140 else (0.0015 if gain_pct >= 0.0090 else (0.0010 if gain_pct >= 0.0050 else 0.0))
-                if pb_pct > 0.0:
-                    stop_lvl = max(round(ent * 1.0030, 2), round(peak * (1.0 - pb_pct), 2))
-                    if cur_p <= stop_lvl:
-                        sol_amt = float(pos["solAmount"])
-                        inv = float(pos["invested"])
-                        gross = sol_amt * cur_p
-                        fee = gross * self.taker_fee_pct
-                        net_ret = gross - fee
-                        profit = round(net_ret - inv, 4)
-                        if profit >= 0.001:
-                            self.charity_5pct_pool = round(self.charity_5pct_pool + net_ret, 6)
-                            self.charity_positions.remove(pos)
-                            self.charity_last_ref_price = cur_p
-                            t_rec = {
-                                "orderId": pos["id"] + "_S",
-                                "side": "SELL",
-                                "price": round(cur_p, 2),
-                                "solAmount": round(sol_amt, 4),
-                                "fee": round(fee, 4),
-                                "profit": profit,
-                                "realizedPnl": profit,
-                                "round": 10,
-                                "execType": "ROUND10_CHARITY_EXIT",
-                                "timestamp": datetime.now(timezone.utc).isoformat()
-                            }
-                            self.trades_history.insert(0, t_rec)
-                            self.trades_history = self.trades_history[:200]
-                            asyncio.create_task(self.db_save_sell_individual(pos["id"], t_rec))
-                            asyncio.create_task(self.db_save_global_div_state())
-
-        if cur_rnd == 9 and self.airdrop_5pct_pool >= 5.0 and len(self.airdrop_positions) < 4:
-            trade_amt = round(min(self.airdrop_5pct_pool, max(5.0, self.airdrop_5pct_pool * 0.25)), 2)
-            if len(self.airdrop_positions) == 0 and self.airdrop_last_ref_price <= 0 and not self.whale_dump_alert:
-                fee = trade_amt * self.taker_fee_pct
-                sol_amt = (trade_amt - fee) / cur_p
-                self.airdrop_5pct_pool = round(self.airdrop_5pct_pool - trade_amt, 6)
-                pos_id = "AIR9_" + str(uuid.uuid4())[:6]
-                pos = {
-                    "id": pos_id,
-                    "round": 9,
-                    "subTrade": len(self.airdrop_positions) + 1,
-                    "label": "R9 AIRDROP POOL",
-                    "entryPrice": round(cur_p, 2),
-                    "solAmount": round(sol_amt, 4),
-                    "invested": trade_amt,
-                    "isMacro": False,
-                    "ts_high": round(cur_p, 2),
-                    "timestamp": datetime.now(timezone.utc).isoformat()
-                }
-                self.airdrop_positions.append(pos)
-                self.airdrop_last_ref_price = cur_p
-                t_rec = {
-                    "orderId": pos_id + "_B",
-                    "side": "BUY",
-                    "price": round(cur_p, 2),
-                    "solAmount": round(sol_amt, 4),
-                    "fee": round(fee, 4),
-                    "profit": 0.0,
-                    "round": 9,
-                    "execType": "ROUND9_AIRDROP_ENTRY",
-                    "timestamp": datetime.now(timezone.utc).isoformat()
-                }
-                self.trades_history.insert(0, t_rec)
-                self.trades_history = self.trades_history[:200]
-                asyncio.create_task(self.db_save_buy(pos, t_rec))
-                asyncio.create_task(self.db_save_global_div_state())
-            else:
-                ref_p = min(float(p["entryPrice"]) for p in self.airdrop_positions) if self.airdrop_positions else self.airdrop_last_ref_price
-                if (ref_p - cur_p) >= 0.25:
-                    if not self.airdrop_tb_active:
-                        self.airdrop_tb_active = True
-                        self.airdrop_tb_lowest = cur_p
-                    else:
-                        if cur_p < self.airdrop_tb_lowest:
-                            self.airdrop_tb_lowest = cur_p
-                        if cur_p >= (self.airdrop_tb_lowest * 1.0010):
-                            self.airdrop_tb_active = False
-                            self.airdrop_tb_lowest = 0.0
-                            fee = trade_amt * self.taker_fee_pct
-                            sol_amt = (trade_amt - fee) / cur_p
-                            self.airdrop_5pct_pool = round(self.airdrop_5pct_pool - trade_amt, 6)
-                            pos_id = "AIR9_" + str(uuid.uuid4())[:6]
-                            pos = {
-                                "id": pos_id,
-                                "round": 9,
-                                "subTrade": len(self.airdrop_positions) + 1,
-                                "label": "R9 AIRDROP POOL",
-                                "entryPrice": round(cur_p, 2),
-                                "solAmount": round(sol_amt, 4),
-                                "invested": trade_amt,
-                                "isMacro": False,
-                                "ts_high": round(cur_p, 2),
-                                "timestamp": datetime.now(timezone.utc).isoformat()
-                            }
-                            self.airdrop_positions.append(pos)
-                            self.airdrop_last_ref_price = cur_p
-                            t_rec = {
-                                "orderId": pos_id + "_B",
-                                "side": "BUY",
-                                "price": round(cur_p, 2),
-                                "solAmount": round(sol_amt, 4),
-                                "fee": round(fee, 4),
-                                "profit": 0.0,
-                                "round": 9,
-                                "execType": "ROUND9_AIRDROP_ENTRY",
-                                "timestamp": datetime.now(timezone.utc).isoformat()
-                            }
-                            self.trades_history.insert(0, t_rec)
-                            self.trades_history = self.trades_history[:200]
-                            asyncio.create_task(self.db_save_buy(pos, t_rec))
-                            asyncio.create_task(self.db_save_global_div_state())
-                else:
-                    self.airdrop_tb_active = False
-
-        if cur_rnd == 10 and self.charity_5pct_pool >= 5.0 and len(self.charity_positions) < 4:
-            trade_amt = round(min(self.charity_5pct_pool, max(5.0, self.charity_5pct_pool * 0.25)), 2)
-            if len(self.charity_positions) == 0 and self.charity_last_ref_price <= 0 and not self.whale_dump_alert:
-                fee = trade_amt * self.taker_fee_pct
-                sol_amt = (trade_amt - fee) / cur_p
-                self.charity_5pct_pool = round(self.charity_5pct_pool - trade_amt, 6)
-                pos_id = "CHR10_" + str(uuid.uuid4())[:6]
-                pos = {
-                    "id": pos_id,
-                    "round": 10,
-                    "subTrade": len(self.charity_positions) + 1,
-                    "label": "R10 CHARITY POOL",
-                    "entryPrice": round(cur_p, 2),
-                    "solAmount": round(sol_amt, 4),
-                    "invested": trade_amt,
-                    "isMacro": False,
-                    "ts_high": round(cur_p, 2),
-                    "timestamp": datetime.now(timezone.utc).isoformat()
-                }
-                self.charity_positions.append(pos)
-                self.charity_last_ref_price = cur_p
-                t_rec = {
-                    "orderId": pos_id + "_B",
-                    "side": "BUY",
-                    "price": round(cur_p, 2),
-                    "solAmount": round(sol_amt, 4),
-                    "fee": round(fee, 4),
-                    "profit": 0.0,
-                    "round": 10,
-                    "execType": "ROUND10_CHARITY_ENTRY",
-                    "timestamp": datetime.now(timezone.utc).isoformat()
-                }
-                self.trades_history.insert(0, t_rec)
-                self.trades_history = self.trades_history[:200]
-                asyncio.create_task(self.db_save_buy(pos, t_rec))
-                asyncio.create_task(self.db_save_global_div_state())
-            else:
-                ref_p = min(float(p["entryPrice"]) for p in self.charity_positions) if self.charity_positions else self.charity_last_ref_price
-                if (ref_p - cur_p) >= 0.25:
-                    if not self.charity_tb_active:
-                        self.charity_tb_active = True
-                        self.charity_tb_lowest = cur_p
-                    else:
-                        if cur_p < self.charity_tb_lowest:
-                            self.charity_tb_lowest = cur_p
-                        if cur_p >= (self.charity_tb_lowest * 1.0010):
-                            self.charity_tb_active = False
-                            self.charity_tb_lowest = 0.0
-                            fee = trade_amt * self.taker_fee_pct
-                            sol_amt = (trade_amt - fee) / cur_p
-                            self.charity_5pct_pool = round(self.charity_5pct_pool - trade_amt, 6)
-                            pos_id = "CHR10_" + str(uuid.uuid4())[:6]
-                            pos = {
-                                "id": pos_id,
-                                "round": 10,
-                                "subTrade": len(self.charity_positions) + 1,
-                                "label": "R10 CHARITY POOL",
-                                "entryPrice": round(cur_p, 2),
-                                "solAmount": round(sol_amt, 4),
-                                "invested": trade_amt,
-                                "isMacro": False,
-                                "ts_high": round(cur_p, 2),
-                                "timestamp": datetime.now(timezone.utc).isoformat()
-                            }
-                            self.charity_positions.append(pos)
-                            self.charity_last_ref_price = cur_p
-                            t_rec = {
-                                "orderId": pos_id + "_B",
-                                "side": "BUY",
-                                "price": round(cur_p, 2),
-                                "solAmount": round(sol_amt, 4),
-                                "fee": round(fee, 4),
-                                "profit": 0.0,
-                                "round": 10,
-                                "execType": "ROUND10_CHARITY_ENTRY",
-                                "timestamp": datetime.now(timezone.utc).isoformat()
-                            }
-                            self.trades_history.insert(0, t_rec)
-                            self.trades_history = self.trades_history[:200]
-                            asyncio.create_task(self.db_save_buy(pos, t_rec))
-                            asyncio.create_task(self.db_save_global_div_state())
-                else:
-                    self.charity_tb_active = False
-
-    async def db_save_commodity_state(self):
-        try:
-            c_map = {
-                p["id"]: {
-                    "p": round(p["currentPrice"], 4),
-                    "h": round(p["high24h"], 4),
-                    "l": round(p["low24h"], 4),
-                    "v": int(p["volume"])
-                }
-                for p in self.commodity_products
-            }
-            async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
-                await session.post(f"{SUPABASE_URL}/rest/v1/active_positions?on_conflict=id", json={
-                    "id": "COMMODITY_STATE",
-                    "round": 0,
-                    "sub_trade": 0,
-                    "label": json.dumps(c_map),
-                    "entry_price": 0.0,
-                    "sol_amount": 0.0,
-                    "invested": round(self.owner_shine_fee_pool, 6),
-                    "is_macro": False,
-                    "target_price": 0.0
-                })
-        except Exception:
-            pass
-
-        def update_commodity_market_tick(self):
-        now_ts = datetime.now(timezone.utc).timestamp()
-        if (now_ts - self.commodity_last_tick_ts) < 15.0:
-            return
-        self.commodity_last_tick_ts = now_ts
-        for prod in self.commodity_products:
-            base = float(prod["basePrice"])
-            cur = float(prod["currentPrice"])
-            drift = -0.0005 if cur > base else 0.0002
-            step_pct = random.uniform(-0.0035, 0.0032) + drift
-            new_p = max(base * 0.65, min(base * 1.25, cur * (1.0 + step_pct)))
-            prod["currentPrice"] = round(new_p, 4)
-            prod["change24h"] = round(((prod["currentPrice"] - base) / base) * 100.0, 2)
-            if prod["currentPrice"] > prod["high24h"]:
-                prod["high24h"] = prod["currentPrice"]
-            if prod["currentPrice"] < prod["low24h"]:
-                prod["low24h"] = prod["currentPrice"]
-
-    def update_price_tick(self, new_price):
-        if new_price <= 0:
-            return
-
-        self.live_price = new_price
-        self.update_quant_indicators(new_price)
-        self.update_commodity_market_tick()
-        self.price_history.append(new_price)
-        if len(self.price_history) > 50:
-            self.price_history.pop(0)
-
-        self.sync_phase_and_round()
-
-        
-        if self.cooldown_remaining > 0:
-            self.latest_signal = {
-                "action": "COOLDOWN",
-                "price": round(self.live_price, 2),
-                "text": f"COOLING DOWN ({self.cooldown_remaining}s) - Securing Realized Profits"
-            }
-        elif self.sol_balance <= 0:
-            if self.whale_sentiment == "BULLISH":
-                self.latest_signal = {
-                    "action": "BUY",
-                    "price": round(self.live_price, 2),
-                    "text": f"BUY SOL NOW @ ${round(self.live_price, 2)} (Whale Inflow: {self.whale_orderflow_ratio}%)"
-                }
-            elif self.whale_sentiment == "BEARISH":
-                self.latest_signal = {
-                    "action": "WAIT",
-                    "price": round(self.live_price, 2),
-                    "text": f"WAIT / DO NOT BUY @ ${round(self.live_price, 2)} (Heavy Whale Selling Pressure)"
-                }
-            else:
-                self.latest_signal = {
-                    "action": "HOLD",
-                    "price": round(self.live_price, 2),
-                    "text": f"SCANNING MARKET @ ${round(self.live_price, 2)} (Orderflow Neutral)"
-                }
-        else:
-            current_net = (self.sol_balance * self.live_price * (1 - self.taker_fee_pct)) - self.invested_amount
-            if current_net >= self.min_net_profit_usdt:
-                if self.ts_low > 0 and self.live_price <= (self.ts_low + 0.15):
-                    self.latest_signal = {
-                        "action": "SELL",
-                        "price": round(self.live_price, 2),
-                        "text": f"SELL / TAKE PROFIT NOW @ ${round(self.live_price, 2)} (+${round(current_net, 2)} USDT Secured)"
-                    }
-                elif self.whale_sentiment == "BULLISH":
-                    self.latest_signal = {
-                        "action": "HOLD",
-                        "price": round(self.live_price, 2),
-                        "text": f"HOLD / RIDE TREND @ ${round(self.live_price, 2)} (+${round(current_net, 2)} USDT, Whales Buying)"
-                    }
-                else:
-                    self.latest_signal = {
-                        "action": "SELL",
-                        "price": round(self.live_price, 2),
-                        "text": f"TAKE PROFIT READY @ ${round(self.live_price, 2)} (Trailing Floor Active: ${round(self.ts_low, 2)})"
-                    }
-            else:
-                if self.whale_sentiment == "BEARISH":
-                    self.latest_signal = {
-                        "action": "HOLD",
-                        "price": round(self.live_price, 2),
-                        "text": f"HOLDING DIP @ ${round(self.live_price, 2)} (Whale Volume Low, Trailing Buy Armed)"
-                    }
-                else:
-                    self.latest_signal = {
-                        "action": "HOLD",
-                        "price": round(self.live_price, 2),
-                        "text": f"HOLDING SOL @ ${round(self.live_price, 2)} (Avg Entry: ${round(self.avg_entry_price, 2)}, Whales Re-accumulating)"
-                    }
-        if self.is_paused or getattr(self, "is_standby_backup", False):
-            return
-
-        self.check_and_trigger_fund_tiers()
-        self.process_round_transitions()
-        self.run_hyper_titan_tick()
-        self.run_micro_scalper_tick()
-        self.run_killer2_scalper_tick()
-        self.run_killer3_scalper_tick()
-        self.run_singularity_tick()
-        self.run_round9_10_pool_tick()
-        self.run_auto_trailing_loop_tick()
-
-        for ord in list(self.wallet_open_orders):
-            w_low = str(ord.get("wallet") or "").lower()
-            o_type = ord.get("orderType", "")
-            side = ord.get("side", "BUY")
-            amt = ord.get("amount", 0.0)
-            target_p = ord.get("price", self.live_price)
-
-            norm_type = str(o_type).upper().replace(" ", "_")
-            fixed_price = float(ord.get("price", target_p))
-            side_str = str(side).upper()
-
-            cur_p = round(self.live_price, 2)
-            lim_p = round(fixed_price, 2)
-            if norm_type == "LIMIT":
-                if side_str == "BUY" and cur_p > 0 and lim_p > 0 and cur_p <= lim_p:
-                    if ord in self.wallet_open_orders:
-                        self.wallet_open_orders.remove(ord)
-                    exact_invest = round(float(ord.get("invested", amt)), 2)
-                    fee = round(exact_invest * self.taker_fee_pct, 4)
-                    self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (exact_invest * self.dex_actual_fee_pct)), 6)
-                    net_invest = exact_invest - fee
-                    sol_bought = round(net_invest / lim_p, 4)
-                    pos_id = "MAN_" + str(uuid.uuid4())[:6]
-                    manual_pos = {
-                        "id": pos_id,
-                        "wallet": w_low,
-                        "round": 0,
-                        "subTrade": 0,
-                        "label": f"WALLET LIMIT BUY ({pos_id})",
-                        "side": "BUY",
-                        "entryPrice": lim_p,
-                        "solAmount": sol_bought,
-                        "invested": exact_invest,
-                        "orderType": "LIMIT",
-                        "isManualWallet": True,
-                        "status": "HOLDING",
-                        "timestamp": datetime.now(timezone.utc).isoformat()
-                    }
-                    self.wallet_active_positions.insert(0, manual_pos)
-                    self.recalc_manual_balance(w_low)
-                    t_record = {
-                        "orderId": str(ord.get("id")),
-                        "wallet": w_low,
-                        "side": "BUY",
-                        "price": lim_p,
-                        "solAmount": sol_bought,
-                        "invested": exact_invest,
-                        "fee": fee,
-                        "profit": 0.0,
-                        "realizedPnl": 0.0,
-                        "round": 0,
-                        "execType": "LIMIT_BUY_FILLED",
-                        "timestamp": datetime.now(timezone.utc).isoformat()
-                    }
-                    self.manual_trades_history.insert(0, t_record)
-                    db_pos = dict(manual_pos)
-                    db_pos["label"] = f"{manual_pos['label']}|{w_low}"
-                    db_tr = dict(t_record)
-                    db_tr["execType"] = f"LIMIT_BUY_FILLED|{w_low}"
-                    asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), {"order_id": str(ord.get("id")) + "_CLOSED", "side": "FILL", "price": lim_p, "sol_amount": 0.0, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": "LIMIT_FILLED"}))
-                    asyncio.create_task(self.db_save_buy(db_pos, db_tr))
-                    asyncio.create_task(self.db_sync_state())
-                    asyncio.create_task(manager.broadcast(""))
-                elif side_str == "SELL" and cur_p > 0 and lim_p > 0 and cur_p >= lim_p:
-                    if ord in self.wallet_open_orders:
-                        self.wallet_open_orders.remove(ord)
-                    sold_sol = round(float(ord.get("solAmount", 0.0)), 4)
-                    cost_basis = round(float(ord.get("invested", 0.0)), 2)
-                    gross_val = round(sold_sol * lim_p, 2)
-                    fee = round(gross_val * self.taker_fee_pct, 4)
-                    self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (gross_val * self.dex_actual_fee_pct)), 6)
-                    net_val = round(gross_val - fee, 2)
-                    net_profit = round(net_val - cost_basis, 4)
-                    if w_low:
-                        self.wallet_manual_pnl[w_low] = round(self.wallet_manual_pnl.get(w_low, 0.0) + net_profit, 4)
-                        self.recalc_manual_balance(w_low)
-                    t_record = {
-                        "orderId": str(ord.get("id")),
-                        "wallet": w_low,
-                        "side": "SELL",
-                        "price": lim_p,
-                        "solAmount": sold_sol,
-                        "invested": cost_basis,
-                        "fee": fee,
-                        "profit": net_profit,
-                        "realizedPnl": net_profit,
-                        "round": 0,
-                        "execType": "LIMIT_SELL_FILLED",
-                        "timestamp": datetime.now(timezone.utc).isoformat()
-                    }
-                    self.manual_trades_history.insert(0, t_record)
-                    self.manual_trades_history = self.manual_trades_history[:200]
-                    db_tr = dict(t_record)
-                    db_tr["execType"] = f"LIMIT_SELL_FILLED|{w_low}"
-                    asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), db_tr))
-                    asyncio.create_task(manager.broadcast(""))
-            elif norm_type in ["TRAILING_STOP", "TRAILING"]:
-                cb = float(ord.get("callbackPct", 1.0))
-                act_p = float(ord.get("activationPrice", 0.0))
-                if side_str == "SELL":
-                    if not ord.get("isActivated", False):
-                        if cur_p >= act_p and act_p > 0:
-                            ord["isActivated"] = True
-                            ord["peakTracked"] = cur_p
-                    else:
-                        current_peak = float(ord.get("peakTracked", cur_p))
-                        if cur_p > current_peak:
-                            ord["peakTracked"] = cur_p
-                            current_peak = cur_p
-                        floor_trigger = round(current_peak * (1.0 - (cb / 100.0)), 2)
-                        if cur_p <= floor_trigger:
-                            if ord in self.wallet_open_orders:
-                                self.wallet_open_orders.remove(ord)
-                            sold_sol = round(float(ord.get("solAmount", 0.0)), 4)
-                            cost_basis = round(float(ord.get("invested", 0.0)), 2)
-                            gross_val = round(sold_sol * cur_p, 2)
-                            fee = round(gross_val * self.taker_fee_pct, 4)
-                            self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (gross_val * self.dex_actual_fee_pct)), 6)
-                            net_val = round(gross_val - fee, 2)
-                            net_profit = round(net_val - cost_basis, 4)
-                            if w_low:
-                                self.wallet_manual_pnl[w_low] = round(self.wallet_manual_pnl.get(w_low, 0.0) + net_profit, 4)
-                                self.recalc_manual_balance(w_low)
-                            t_record = {
-                                "orderId": str(ord.get("id")),
-                                "wallet": w_low,
-                                "side": "SELL",
-                                "price": cur_p,
-                                "solAmount": sold_sol,
-                                "invested": cost_basis,
-                                "fee": fee,
-                                "profit": net_profit,
-                                "realizedPnl": net_profit,
-                                "round": 0,
-                                "execType": "TRAILING_SELL_FILLED",
-                                "timestamp": datetime.now(timezone.utc).isoformat()
-                            }
-                            self.manual_trades_history.insert(0, t_record)
-                            self.manual_trades_history = self.manual_trades_history[:200]
-                            db_tr = dict(t_record)
-                            db_tr["execType"] = f"TRAILING_SELL_FILLED|{w_low}"
-                            asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), db_tr))
-                            asyncio.create_task(manager.broadcast(""))
-                elif side_str == "BUY":
-                    if cur_p <= 1.0:
-                        continue
-                    if not ord.get("isActivated", False):
-                        if act_p <= 0 or cur_p <= act_p:
-                            ord["isActivated"] = True
-                            ord["lowestTracked"] = cur_p
-                    else:
-                        current_low = float(ord.get("lowestTracked", cur_p))
-                        if cur_p < current_low:
-                            ord["lowestTracked"] = cur_p
-                            current_low = cur_p
-                        ceil_trigger = round(current_low * (1.0 + (cb / 100.0)), 2)
-                        if cur_p >= ceil_trigger:
-                            if ord in self.wallet_open_orders:
-                                self.wallet_open_orders.remove(ord)
-                            exact_invest = round(float(ord.get("invested", amt)), 2)
-                            fee = round(exact_invest * self.taker_fee_pct, 4)
-                            self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (exact_invest * self.dex_actual_fee_pct)), 6)
-                            net_invest = exact_invest - fee
-                            sol_bought = round(net_invest / cur_p, 4)
-                            pos_id = "MAN_" + str(uuid.uuid4())[:6]
-                            manual_pos = {
-                                "id": pos_id,
-                                "wallet": w_low,
-                                "round": 0,
-                                "subTrade": 0,
-                                "label": "WALLET TRAILING BUY",
-                                "side": "BUY",
-                                "entryPrice": cur_p,
-                                "solAmount": sol_bought,
-                                "invested": exact_invest,
-                                "orderType": "TRAILING_STOP",
-                                "isManualWallet": True,
-                                "status": "FILLED",
-                                "timestamp": datetime.now(timezone.utc).isoformat()
-                            }
-                            self.wallet_active_positions.insert(0, manual_pos)
-                            self.recalc_manual_balance(w_low)
-                            t_record = {
-                                "orderId": str(ord.get("id")),
-                                "wallet": w_low,
-                                "side": "BUY",
-                                "price": cur_p,
-                                "solAmount": sol_bought,
-                                "invested": exact_invest,
-                                "fee": fee,
-                                "profit": 0.0,
-                                "realizedPnl": 0.0,
-                                "round": 0,
-                                "execType": "TRAILING_BUY_FILLED",
-                                "timestamp": datetime.now(timezone.utc).isoformat()
-                            }
-                            self.manual_trades_history.insert(0, t_record)
-                            self.manual_trades_history = self.manual_trades_history[:200]
-                            db_pos = dict(manual_pos)
-                            db_pos["label"] = f"{manual_pos['label']}|{w_low}"
-                            db_tr = dict(t_record)
-                            db_tr["execType"] = f"TRAILING_BUY_FILLED|{w_low}"
-                            asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), {"order_id": str(ord.get("id")) + "_CLOSED", "side": "FILL", "price": cur_p, "sol_amount": 0.0, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": "TRAILING_FILLED"}))
-                            asyncio.create_task(self.db_save_buy(db_pos, db_tr))
-                            asyncio.create_task(manager.broadcast(""))
-            elif norm_type == "TRIGGER":
-                trig_p = round(float(ord.get("stopPrice", 0.0) or ord.get("price", 0.0)), 2)
-                t_dir = ord.get("triggerDirection", "BELOW" if trig_p <= float(ord.get("activationPrice", cur_p)) else "ABOVE")
-                should_exec = False
-                if cur_p > 1.0 and trig_p > 1.0:
-                    if t_dir == "BELOW" and cur_p <= trig_p:
-                        should_exec = True
-                    elif t_dir == "ABOVE" and cur_p >= trig_p:
-                        should_exec = True
-
-                if should_exec:
-                    req_lim = round(float(ord.get("limitPrice", 0.0)), 2)
-                    need_limit_wait = (req_lim > 0 and ((side_str == "BUY" and cur_p > req_lim) or (side_str == "SELL" and cur_p < req_lim)))
-                    if need_limit_wait:
-                        ord["orderType"] = "LIMIT"
-                        ord["price"] = req_lim
-                        ord["entryPrice"] = req_lim
-                        ord["statusText"] = f"LIMIT {side_str} @ ${req_lim}"
-                        asyncio.create_task(manager.broadcast(""))
-                        continue
-                    if ord in self.wallet_open_orders:
-                        self.wallet_open_orders.remove(ord)
-                    exec_fill_p = cur_p
-                    if side_str == "SELL":
-                        sold_sol = round(float(ord.get("solAmount", 0.0)), 4)
-                        cost_basis = round(float(ord.get("invested", 0.0)), 2)
-                        gross_val = round(sold_sol * exec_fill_p, 2)
-                        fee = round(gross_val * self.taker_fee_pct, 4)
-                        self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (gross_val * self.dex_actual_fee_pct)), 6)
-                        net_val = round(gross_val - fee, 2)
-                        net_profit = round(net_val - cost_basis, 4)
-                        if w_low:
-                            self.wallet_manual_pnl[w_low] = round(self.wallet_manual_pnl.get(w_low, 0.0) + net_profit, 4)
-                            self.recalc_manual_balance(w_low)
-                        t_record = {
-                            "orderId": str(ord.get("id")),
-                            "wallet": w_low,
-                            "side": "SELL",
-                            "price": exec_fill_p,
-                            "solAmount": sold_sol,
-                            "invested": cost_basis,
-                            "fee": fee,
-                            "profit": net_profit,
-                            "realizedPnl": net_profit,
-                            "round": 0,
-                            "execType": "TRIGGER_SELL_FILLED",
-                            "timestamp": datetime.now(timezone.utc).isoformat()
-                        }
-                        self.manual_trades_history.insert(0, t_record)
-                        self.manual_trades_history = self.manual_trades_history[:200]
-                        db_tr = dict(t_record)
-                        db_tr["execType"] = f"TRIGGER_SELL_FILLED|{w_low}"
-                        asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), db_tr))
-                    else:
-                        exact_invest = round(float(ord.get("invested", amt)), 2)
-                        fee = round(exact_invest * self.taker_fee_pct, 4)
-                        self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (exact_invest * self.dex_actual_fee_pct)), 6)
-                        net_invest = exact_invest - fee
-                        sol_bought = round(net_invest / exec_fill_p, 4)
-                        pos_id = "MAN_" + str(uuid.uuid4())[:6]
-                        manual_pos = {
-                            "id": pos_id,
-                            "wallet": w_low,
-                            "round": 0,
-                            "subTrade": 0,
-                            "label": "WALLET TRIGGER BUY",
-                            "side": "BUY",
-                            "entryPrice": exec_fill_p,
-                            "solAmount": sol_bought,
-                            "invested": exact_invest,
-                            "orderType": "TRIGGER",
-                            "isManualWallet": True,
-                            "status": "FILLED",
-                            "timestamp": datetime.now(timezone.utc).isoformat()
-                        }
-                        self.wallet_active_positions.insert(0, manual_pos)
-                        self.recalc_manual_balance(w_low)
-                        t_record = {
-                            "orderId": str(ord.get("id")),
-                            "wallet": w_low,
-                            "side": "BUY",
-                            "price": exec_fill_p,
-                            "solAmount": sol_bought,
-                            "invested": exact_invest,
-                            "fee": fee,
-                            "profit": 0.0,
-                            "realizedPnl": 0.0,
-                            "round": 0,
-                            "execType": "TRIGGER_BUY_FILLED",
-                            "timestamp": datetime.now(timezone.utc).isoformat()
-                        }
-                        self.manual_trades_history.insert(0, t_record)
-                        self.manual_trades_history = self.manual_trades_history[:200]
-                        db_pos = dict(manual_pos)
-                        db_pos["label"] = f"{manual_pos['label']}|{w_low}"
-                        db_tr = dict(t_record)
-                        db_tr["execType"] = f"TRIGGER_BUY_FILLED|{w_low}"
-                        asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), {"order_id": str(ord.get("id")) + "_CLOSED", "side": "FILL", "price": exec_fill_p, "sol_amount": 0.0, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": "TRIGGER_FILLED"}))
-                        asyncio.create_task(self.db_save_buy(db_pos, db_tr))
-                    asyncio.create_task(manager.broadcast(""))
-            elif norm_type in ["TP_SL", "TP/SL", "OCO"]:
-                p1 = round(float(ord.get("limitPrice", 0.0)), 2)
-                p2 = round(float(ord.get("stopPrice", 0.0)), 2)
-                init_p = round(float(ord.get("activationPrice", cur_p)), 2)
-                should_exec = False
-                exec_label = "OCO_FILLED"
-                fill_target_p = cur_p
-
-                if side_str == "SELL":
-                    targets = [x for x in [p1, p2] if x > 0]
-                    upper_tp = max([x for x in targets if x >= init_p], default=0.0)
-                    lower_sl = min([x for x in targets if x < init_p], default=0.0)
-                    if upper_tp > 0 and cur_p >= upper_tp:
-                        should_exec = True
-                        exec_label = "TP_FILLED"
-                        fill_target_p = upper_tp
-                    elif lower_sl > 0 and cur_p <= lower_sl:
-                        should_exec = True
-                        exec_label = "SL_FILLED"
-                        fill_target_p = lower_sl
-
-                    if should_exec:
-                        if ord in self.wallet_open_orders:
-                            self.wallet_open_orders.remove(ord)
-                        sold_sol = round(float(ord.get("solAmount", 0.0)), 4)
-                        cost_basis = round(float(ord.get("invested", 0.0)), 2)
-                        gross_val = round(sold_sol * cur_p, 2)
-                        fee = round(gross_val * self.taker_fee_pct, 4)
-                        self.owner_fee_pool = round(self.owner_fee_pool + max(0.0, fee - (gross_val * self.dex_actual_fee_pct)), 6)
-                        net_val = round(gross_val - fee, 2)
-                        net_profit = round(net_val - cost_basis, 4)
-                        if w_low:
-                            self.wallet_manual_pnl[w_low] = round(self.wallet_manual_pnl.get(w_low, 0.0) + net_profit, 4)
-                            self.recalc_manual_balance(w_low)
-                        t_record = {
-                            "orderId": str(ord.get("id")),
-                            "wallet": w_low,
-                            "side": "SELL",
-                            "price": cur_p,
-                            "solAmount": sold_sol,
-                            "invested": cost_basis,
-                            "fee": fee,
-                            "profit": net_profit,
-                            "realizedPnl": net_profit,
-                            "round": 0,
-                            "execType": f"OCO_{exec_label}",
-                            "timestamp": datetime.now(timezone.utc).isoformat()
-                        }
-                        self.manual_trades_history.insert(0, t_record)
-                        self.manual_trades_history = self.manual_trades_history[:200]
-                        db_tr = dict(t_record)
-                        db_tr["execType"] = f"OCO_{exec_label}|{w_low}"
-                        asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), db_tr))
-                        asyncio.create_task(manager.broadcast(""))
-                elif side_str == "BUY":
-                    targets = [x for x in [p1, p2] if x > 0]
-                    lower_target = min(targets) if targets else 0.0
-                    upper_target = max(targets) if targets else 0.0
-
-                    if lower_target > 0 and lower_target < init_p and cur_p <= lower_target:
-                        should_exec = True
-                        exec_label = "DIP_BUY_FILLED"
-                        fill_target_p = lower_target
-                    elif upper_target > 0 and upper_target > init_p and cur_p >= upper_target:
-                        should_exec = True
-                        exec_label = "BREAKOUT_BUY_FILLED"
-                        fill_target_p = upper_target
-
-                    if should_exec:
-                        if ord in self.wallet_open_orders:
-                            self.wallet_open_orders.remove(ord)
-                        exact_invest = round(float(ord.get("invested", amt)), 2)
-                        fee = round(exact_invest * self.taker_fee_pct, 4)
-                        net_invest = exact_invest - fee
-                        sol_bought = round(net_invest / fill_target_p, 4)
-                        pos_id = "MAN_" + str(uuid.uuid4())[:6]
-                        manual_pos = {
-                            "id": pos_id,
-                            "wallet": w_low,
-                            "round": 0,
-                            "subTrade": 0,
-                            "label": "WALLET OCO BUY",
-                            "side": "BUY",
-                            "entryPrice": fill_target_p,
-                            "solAmount": sol_bought,
-                            "invested": exact_invest,
-                            "orderType": "OCO",
-                            "isManualWallet": True,
-                            "status": "FILLED",
-                            "timestamp": datetime.now(timezone.utc).isoformat()
-                        }
-                        self.wallet_active_positions.insert(0, manual_pos)
-                        self.recalc_manual_balance(w_low)
-                        t_record = {
-                            "orderId": str(ord.get("id")),
-                            "wallet": w_low,
-                            "side": "BUY",
-                            "price": cur_p,
-                            "solAmount": sol_bought,
-                            "invested": exact_invest,
-                            "fee": fee,
-                            "profit": 0.0,
-                            "realizedPnl": 0.0,
-                            "round": 0,
-                            "execType": f"OCO_{exec_label}",
-                            "timestamp": datetime.now(timezone.utc).isoformat()
-                        }
-                        self.manual_trades_history.insert(0, t_record)
-                        db_pos = dict(manual_pos)
-                        db_pos["label"] = f"{manual_pos['label']}|{w_low}"
-                        db_tr = dict(t_record)
-                        db_tr["execType"] = f"OCO_{exec_label}|{w_low}"
-                        asyncio.create_task(self.db_save_sell_individual(str(ord.get("id")), {"order_id": str(ord.get("id")) + "_CLOSED", "side": "FILL", "price": fill_target_p, "sol_amount": 0.0, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": "OCO_FILLED"}))
-                        asyncio.create_task(self.db_save_buy(db_pos, db_tr))
-                        asyncio.create_task(self.db_sync_state())
-                        asyncio.create_task(manager.broadcast(""))
-
-        if self.cooldown_remaining > 0:
-            self.cooldown_remaining -= 1
-            return
-
-        min_ord = self.get_min_order_size()
-        cfg = self.get_bot_slot_allocation("HOME")
-        regular_positions = [p for p in self.active_positions if not p.get("isMacro", False)]
-        macro_positions = [p for p in self.active_positions if p.get("isMacro", False)]
-
-        if len(regular_positions) == 0:
-            self.tb_active = False
-            self.tb_stage = "IDLE"
-            if self.total_user_capital >= 8.0 and self.usdt_balance >= min_ord:
-                self.execute_buy(is_sub_trade=False, escalate_round=False)
-            return
-        last_entry = min(float(p["entryPrice"]) for p in regular_positions)
-        req_dip = round((0.50 if self.whale_dump_alert else 0.30) * getattr(self, "quant_dip_mult", 1.0), 3)
-
-        dip_usd = last_entry - self.live_price
-        if dip_usd < req_dip:
-            self.tb_active = False
-            self.tb_stage = "IDLE"
-        else:
-            if not self.tb_active:
-                self.tb_active = True
-                self.tb_lowest_price = self.live_price
-
-            if self.tb_active:
-                if self.live_price < self.tb_lowest_price:
-                    self.tb_lowest_price = self.live_price
-
-                
-                if self.live_price >= bounce_target:
-                    self.tb_active = False
-                    self.tb_stage = "IDLE"
-                    active_count = len(regular_positions)
-                    if active_count < cfg["slots"] and self.total_user_capital >= 8.0 and self.usdt_balance >= min_ord:
-                        self.execute_buy(is_sub_trade=(active_count > 0))
-                        return
-
-        regular_positions = [p for p in self.active_positions if not p.get("isMacro", False)]
-        for pos in list(regular_positions):
-            entry_p = float(pos["entryPrice"])
-            current_p = float(self.live_price)
-            if current_p > entry_p:
-                if "ts_high" not in pos or current_p > float(pos.get("ts_high", entry_p)):
-                    pos["ts_high"] = round(current_p, 2)
-
-                peak = float(pos["ts_high"])
-                gain_pct = (peak - entry_p) / entry_p
-
-                t_mult = getattr(self, "quant_trail_mult", 1.0)
-                if gain_pct >= 0.0200:
-                    pb_pct = 0.0026 * t_mult
-                    self.ts_stage = "STAGE_3"
-                elif gain_pct >= 0.0120:
-                    pb_pct = 0.0020 * t_mult
-                    self.ts_stage = "STAGE_2"
-                elif gain_pct >= 0.0070:
-                    pb_pct = 0.0014 * t_mult
-                    self.ts_stage = "STAGE_1"
-                else:
-                    pb_pct = 0.0
-
-                if pb_pct > 0.0:
-                    calc_stop = round(peak * (1.0 - pb_pct), 2)
-                    min_allowed_stop = round(entry_p * 1.0048, 2)
-                    if calc_stop < min_allowed_stop:
-                        calc_stop = min_allowed_stop
-                    if "ts_low" not in pos or calc_stop > float(pos.get("ts_low", 0.0)):
-                        pos["ts_low"] = calc_stop
-                        self.ts_low = calc_stop
-                    self.ts_high = peak
-
-                    if current_p <= pos["ts_low"]:
-                        self.execute_sell_individual(pos)
-                        break
-
-bot = UltraQuantSpotBot()
-
-class ConnectionManager:
-    def __init__(self):
-        self.active_connections = []
-        self.connection_wallets = {}
-
-    async def connect(self, websocket: WebSocket):
-        await websocket.accept()
-        self.active_connections.append(websocket)
-
-    def disconnect(self, websocket: WebSocket):
-        if websocket in self.active_connections:
-            self.active_connections.remove(websocket)
-        self.connection_wallets.pop(websocket, None)
-
-    def set_wallet(self, websocket: WebSocket, wallet: str):
-        w_clean = str(wallet or "").strip()
-        if w_clean:
-            self.connection_wallets[websocket] = w_clean
-        else:
-            self.connection_wallets.pop(websocket, None)
-
-    async def broadcast(self, message: str):
-        for connection in list(self.active_connections):
-            try:
-                w_sock = self.connection_wallets.get(connection, "")
-                await connection.send_text(json.dumps(bot.get_state(w_sock)))
-            except Exception:
-                self.disconnect(connection)
-
-manager = ConnectionManager()
-
-
-
-airdrop_user_store = {}
-
-@app.get("/")
-def home():
-    return {"status": "SHINE DEX BSC Quant Engine", "network": "BNB Smart Chain", "active": True}
-
-@app.get("/health")
-def health():
-    return {"status": "ok"}
-
-@app.get("/status")
-def get_bot_status(wallet: str = ""):
-    return bot.get_state(wallet)
-
-def fetch_onchain_shine_balance(wallet_addr: str) -> float:
-    if not w3_deploy or not Web3.is_address(wallet_addr) or not Web3.is_address(bot.shine_token_address):
-        return 0.0
-    try:
-        abi = [{"inputs": [{"internalType": "address", "name": "account", "type": "address"}], "name": "balanceOf", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}]
-        token = w3_deploy.eth.contract(address=Web3.to_checksum_address(bot.shine_token_address), abi=abi)
-        raw = token.functions.balanceOf(Web3.to_checksum_address(wallet_addr)).call()
-        return round(float(raw) / 1e18, 4)
-    except Exception:
-        return 0.0
-
-@app.get("/api/airdrop/{wallet}")
-async def get_airdrop_data(wallet: str):
-    w_lower = str(wallet or "").lower().strip()
-    onchain_shine = await asyncio.to_thread(fetch_onchain_shine_balance, w_lower)
-    if w_lower in airdrop_user_store:
-        obj = dict(airdrop_user_store[w_lower])
-        last_seen_chain = float(obj.get("lastOnchainShine", onchain_shine))
-        if onchain_shine > last_seen_chain:
-            obj["shineBalance"] = round(float(obj.get("shineBalance", 0.0)) + (onchain_shine - last_seen_chain), 6)
-        obj["lastOnchainShine"] = onchain_shine
-        airdrop_user_store[w_lower] = obj
-        return obj
-    try:
-        async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
-            async with session.get(f"{SUPABASE_URL}/rest/v1/active_positions?id=eq.AIR_{w_lower}") as resp:
-                if resp.status == 200:
-                    rows = await resp.json()
-                    if isinstance(rows, list) and len(rows) > 0:
-                        row = rows[0]
-                        lbl = str(row.get("label") or "")
-                        extra = json.loads(lbl) if lbl.startswith("{") else {}
-                        stored_bal = float(row.get("invested") or 0.0)
-                        last_seen_chain = float(extra.get("lastOnchainShine", onchain_shine))
-                        if onchain_shine > last_seen_chain:
-                            stored_bal = round(stored_bal + (onchain_shine - last_seen_chain), 6)
-                        obj = {
-                            "success": True,
-                            "shineBalance": stored_bal,
-                            "lastOnchainShine": onchain_shine,
-                            "holdings": extra.get("holdings", []),
-                            "ordersHistory": extra.get("ordersHistory", []),
-                            "realizedProfit": float(row.get("sol_amount") or 0.0),
-                            "profit24h": float(row.get("entry_price") or 0.0)
-                        }
-                        airdrop_user_store[w_lower] = obj
-                        return obj
-    except Exception:
-        pass
-    return {"success": True, "shineBalance": onchain_shine, "holdings": [], "ordersHistory": [], "realizedProfit": 0.0, "profit24h": 0.0}
-
-async def persist_airdrop_user(w_lower, obj):
-    airdrop_user_store[w_lower] = obj
-    try:
-        async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
-            await session.post(f"{SUPABASE_URL}/rest/v1/active_positions?on_conflict=id", json={
-                "id": f"AIR_{w_lower}",
-                "round": 0,
-                "sub_trade": 0,
-                "label": json.dumps({"holdings": obj.get("holdings", []), "ordersHistory": obj.get("ordersHistory", [])[:100], "lastOnchainShine": float(obj.get("lastOnchainShine", 0.0))}),
-                "entry_price": float(obj.get("profit24h", 0.0)),
-                "sol_amount": float(obj.get("realizedProfit", 0.0)),
-                "invested": float(obj.get("shineBalance", 0.0)),
-                "is_macro": False,
-                "target_price": 0.0
-            })
-    except Exception:
-        pass
-
-async def credit_owner_shine_fee(fee_amt):
-    if fee_amt <= 0:
-        return
-    bot.owner_shine_fee_pool = round(bot.owner_shine_fee_pool + fee_amt, 6)
-    owner_obj = await get_airdrop_data(bot.root_owner_address)
-    owner_obj["shineBalance"] = round(float(owner_obj.get("shineBalance", 0.0)) + fee_amt, 6)
-    await persist_airdrop_user(bot.root_owner_address, owner_obj)
-    asyncio.create_task(bot.db_save_global_div_state())
-
-@app.post("/api/airdrop/buy")
-async def airdrop_buy_product(request: Request):
-    try:
-        body = await request.json()
-        wallet = str(body.get("wallet") or "").lower().strip()
-        prod_id = str(body.get("prodId") or "").strip()
-        qty = max(1, int(body.get("qty") or 1))
-        if not wallet:
-            return {"success": False, "error": "Wallet required"}
-        prod = next((p for p in bot.commodity_products if p["id"] == prod_id), None)
-        if not prod:
-            return {"success": False, "error": "Product not found"}
-
-        user_data = await get_airdrop_data(wallet)
-        cur_bal = float(user_data.get("shineBalance", 0.0))
-        exec_price = round(float(prod["currentPrice"]) * 1.001, 4)
-        gross_cost = round(exec_price * qty, 6)
-        fee = round(gross_cost * 0.001, 6)
-        total_cost = round(gross_cost + fee, 6)
-        if cur_bal < total_cost:
-            return {"success": False, "error": f"Insufficient SHINE. Required: {total_cost:.4f}, Available: {cur_bal:.2f}"}
-
-        now_dt = datetime.now(timezone.utc)
-        now_ts = now_dt.timestamp()
-        user_data["shineBalance"] = round(cur_bal - total_cost, 6)
-        holdings = list(user_data.get("holdings", []))
-        hold_item = {
-            "holdId": "H_" + str(uuid.uuid4())[:8],
-            "prodId": prod["id"],
-            "name": prod["name"],
-            "buyPrice": exec_price,
-            "qty": qty,
-            "boughtAtTs": now_ts,
-            "time": now_dt.strftime("%H:%M:%S")
-        }
-        holdings.append(hold_item)
-        user_data["holdings"] = holdings
-        orders_hist = list(user_data.get("ordersHistory", []))
-        orders_hist.insert(0, {
-            "type": "BUY",
-            "name": prod["name"],
-            "price": exec_price,
-            "fee": fee,
-            "total": total_cost,
-            "profit": 0.0,
-            "time": now_dt.strftime("%H:%M:%S")
-        })
-        user_data["ordersHistory"] = orders_hist[:100]
-
-        base = float(prod["basePrice"])
-        pump_step = min(0.01, 0.0005 * qty)
-        prod["currentPrice"] = round(min(base * 1.35, float(prod["currentPrice"]) * (1.0 + pump_step)), 4)
-        prod["change24h"] = round(((prod["currentPrice"] - base) / base) * 100.0, 2)
-        if prod["currentPrice"] > prod["high24h"]:
-            prod["high24h"] = prod["currentPrice"]
-        prod["volume"] = int(prod["volume"]) + qty
-
-        await persist_airdrop_user(wallet, user_data)
-        await credit_owner_shine_fee(fee)
-        asyncio.create_task(bot.db_save_commodity_state())
-        return {**user_data, "execPrice": exec_price, "fee": fee, "totalCost": total_cost}
-    except Exception as e:
-        return {"success": False, "error": str(e)}
-
-@app.post("/api/airdrop/sell")
-async def airdrop_sell_product(request: Request):
-    try:
-        body = await request.json()
-        wallet = str(body.get("wallet") or "").lower().strip()
-        idx = int(body.get("index", -1))
-        hold_id = str(body.get("holdId") or "").strip()
-        if not wallet:
-            return {"success": False, "error": "Wallet required"}
-
-        user_data = await get_airdrop_data(wallet)
-        holdings = list(user_data.get("holdings", []))
-        item = None
-        target_idx = -1
-        if hold_id:
-            for i, h in enumerate(holdings):
-                if h.get("holdId") == hold_id:
-                    item = h
-                    target_idx = i
-                    break
-        if item is None and 0 <= idx < len(holdings):
-            item = holdings[idx]
-            target_idx = idx
-        if item is None:
-            return {"success": False, "error": "Holding not found"}
-
-        now_dt = datetime.now(timezone.utc)
-        now_ts = now_dt.timestamp()
-        bought_ts = float(item.get("boughtAtTs") or 0.0)
-        if bought_ts > 0 and (now_ts - bought_ts) < 60.0:
-            wait_sec = int(60.0 - (now_ts - bought_ts)) + 1
-            return {"success": False, "error": f"Anti-cheat hold guard active: Please wait {wait_sec}s before selling."}
-
-        prod = next((p for p in bot.commodity_products if p["id"] == item.get("prodId")), None)
-        market_p = float(prod["currentPrice"]) if prod else float(item.get("buyPrice", 0.0))
-        exec_price = round(market_p * 0.999, 4)
-        qty = int(item.get("qty", 1))
-        gross_ret = round(exec_price * qty, 6)
-        fee = round(gross_ret * 0.001, 6)
-        net_ret = round(gross_ret - fee, 6)
-        buy_cost = float(item.get("buyPrice", 0.0)) * qty
-        net_profit = round(net_ret - buy_cost, 4)
-
-        holdings.pop(target_idx)
-        user_data["holdings"] = holdings
-        user_data["shineBalance"] = round(float(user_data.get("shineBalance", 0.0)) + net_ret, 6)
-        user_data["realizedProfit"] = round(float(user_data.get("realizedProfit", 0.0)) + net_profit, 4)
-        user_data["profit24h"] = round(float(user_data.get("profit24h", 0.0)) + net_profit, 4)
-        orders_hist = list(user_data.get("ordersHistory", []))
-        orders_hist.insert(0, {
-            "type": "SELL",
-            "name": item.get("name", "Product"),
-            "price": exec_price,
-            "fee": fee,
-            "total": net_ret,
-            "profit": net_profit,
-            "time": now_dt.strftime("%H:%M:%S")
-        })
-        user_data["ordersHistory"] = orders_hist[:100]
-
-        if prod:
-            base = float(prod["basePrice"])
-            dump_step = min(0.015, 0.0008 * qty)
-            prod["currentPrice"] = round(max(base * 0.75, float(prod["currentPrice"]) * (1.0 - dump_step)), 4)
-            prod["change24h"] = round(((prod["currentPrice"] - base) / base) * 100.0, 2)
-            if prod["currentPrice"] < prod["low24h"]:
-                prod["low24h"] = prod["currentPrice"]
-
-        await persist_airdrop_user(wallet, user_data)
-        await credit_owner_shine_fee(fee)
-        asyncio.create_task(bot.db_save_commodity_state())
-        return {**user_data, "execPrice": exec_price, "fee": fee, "netReturn": net_ret, "netProfit": net_profit}
-    except Exception as e:
-        return {"success": False, "error": str(e)}
-
-@app.post("/api/airdrop/physical-claim")
-async def airdrop_physical_claim(request: Request):
-    try:
-        body = await request.json()
-        wallet = str(body.get("wallet") or "").lower().strip()
-        idx = int(body.get("index", -1))
-        hold_id = str(body.get("holdId") or "").strip()
-        full_name = str(body.get("fullName") or "").strip()
-        phone = str(body.get("phone") or "").strip()
-        ship_addr = str(body.get("address") or "").strip()
-        if not wallet or not full_name or not phone or not ship_addr:
-            return {"success": False, "error": "Wallet, name, phone and shipping address are required"}
-
-        user_data = await get_airdrop_data(wallet)
-        holdings = list(user_data.get("holdings", []))
-        item = None
-        target_idx = -1
-        if hold_id:
-            for i, h in enumerate(holdings):
-                if h.get("holdId") == hold_id:
-                    item = h
-                    target_idx = i
-                    break
-        if item is None and 0 <= idx < len(holdings):
-            item = holdings[idx]
-            target_idx = idx
-        if item is None:
-            return {"success": False, "error": "Holding not found"}
-
-        holdings.pop(target_idx)
-        user_data["holdings"] = holdings
-        now_dt = datetime.now(timezone.utc)
-        orders_hist = list(user_data.get("ordersHistory", []))
-        orders_hist.insert(0, {
-            "type": "CLAIM_PHYSICAL",
-            "name": item.get("name", "Product"),
-            "price": float(item.get("buyPrice", 0.0)),
-            "fee": 0.0,
-            "total": float(item.get("buyPrice", 0.0)) * int(item.get("qty", 1)),
-            "profit": 0.0,
-            "time": now_dt.strftime("%H:%M:%S")
-        })
-        user_data["ordersHistory"] = orders_hist[:100]
-        await persist_airdrop_user(wallet, user_data)
-
-        claim_id = "PHY_" + str(uuid.uuid4())[:6]
-        async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
-            await session.post(f"{SUPABASE_URL}/rest/v1/active_positions?on_conflict=id", json={
-                "id": claim_id,
-                "round": 0,
-                "sub_trade": int(item.get("qty", 1)),
-                "label": json.dumps({"wallet": wallet, "prod": item.get("name"), "name": full_name, "phone": phone, "address": ship_addr}),
-                "entry_price": float(item.get("buyPrice", 0.0)),
-                "sol_amount": float(item.get("qty", 1)),
-                "invested": float(item.get("buyPrice", 0.0)) * int(item.get("qty", 1)),
-                "is_macro": False,
-                "target_price": 0.0
-            })
-        return {**user_data, "claimId": claim_id}
-    except Exception as e:
-        return {"success": False, "error": str(e)}
-
-@app.post("/api/trading/claim-voucher")
-async def create_claim_voucher(request: Request):
-    if not w3_deploy or not BOT_EXECUTOR_KEY:
-        return {"error": "Server claim signer not configured"}
-    try:
-        from eth_account.messages import encode_defunct
-        body = await request.json()
-        wallet_raw = str(body.get("wallet") or "").strip()
-        if not Web3.is_address(wallet_raw):
-            return {"error": "Invalid wallet address"}
-        w_lower = wallet_raw.lower()
-        user_addr = Web3.to_checksum_address(wallet_raw)
-        vault_addr = Web3.to_checksum_address(bot.shine_vault_address)
-
-        user_slot_cost = 0.0
-        direct_team_cost = 0.0
-        onchain_info = await asyncio.to_thread(bot.fetch_onchain_registered_members)
-        onchain_wallets = onchain_info.get("wallets") or set()
-        upline_map = onchain_info.get("upline_map") or {}
-        direct_wallets = {dw for dw, up in upline_map.items() if up == w_lower and dw != w_lower}
-        cutoff_prefix = str(bot.contract_deploy_iso or "2026-12-01T04:00:00")[:19]
-
-        async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
-            async with session.get(f"{SUPABASE_URL}/rest/v1/user_activated_slots?select=wallet_address,program,level,cost,activated_at") as resp_s:
-                all_slot_rows = await resp_s.json() if resp_s.status == 200 else []
-            if not direct_wallets:
-                async with session.get(f"{SUPABASE_URL}/rest/v1/shine_members?upline_address=eq.{w_lower}&select=wallet_address") as resp_m:
-                    direct_rows = await resp_m.json() if resp_m.status == 200 else []
-                    if isinstance(direct_rows, list):
-                        for dm in direct_rows:
-                            dw = str(dm.get("wallet_address") or "").lower().strip()
-                            if dw and dw != w_lower:
-                                direct_wallets.add(dw)
-
-            user_uniq = {}
-            team_uniq = {}
-            all_uniq = {}
-            v1_l4_eligible = {bot.root_owner_address}
-            user_join_iso = cutoff_prefix
-            team_join_iso = cutoff_prefix
-            if isinstance(all_slot_rows, list):
-                for r in all_slot_rows:
-                    rw = str(r.get("wallet_address") or "").lower().strip()
-                    act_at = str(r.get("activated_at") or "")
-                    if act_at and act_at[:19] < cutoff_prefix:
-                        continue
-                    if onchain_wallets and rw not in onchain_wallets:
-                        continue
-                    sk = f"{rw}_{r.get('program')}_{r.get('level')}"
-                    c_val = float(r.get("cost") or 0.0)
-                    if str(r.get("program")) == "V1" and int(r.get("level") or 0) == 4:
-                        v1_l4_eligible.add(rw)
-                    if rw and rw != bot.root_owner_address:
-                        all_uniq[sk] = c_val
-                    if rw == w_lower:
-                        user_uniq[sk] = c_val
-                        if act_at and (user_join_iso == cutoff_prefix or act_at[:19] < user_join_iso):
-                            user_join_iso = act_at[:19]
-                    elif rw in direct_wallets:
-                        team_uniq[sk] = c_val
-                        if act_at and (team_join_iso == cutoff_prefix or act_at[:19] < team_join_iso):
-                            team_join_iso = act_at[:19]
-            user_slot_cost = sum(user_uniq.values())
-            direct_team_cost = sum(team_uniq.values())
-            all_real_cap = round((sum(all_uniq.values()) * 0.80) + bot.owner_real_capital, 2)
-
-        denom = max(bot.total_user_capital, all_real_cap)
-        if denom <= 0.0:
-            return {"error": "No active vault capital"}
-        if w_lower == bot.root_owner_address:
-            user_cap = bot.owner_real_capital
-        else:
-            user_cap = user_slot_cost * 0.80
-        scale_ratio = min(1.0, user_cap / denom) if (user_cap > 0 and denom > 0) else 0.0
-        team_cap = direct_team_cost * 0.80
-        team_scale = min(1.0, team_cap / denom) if (team_cap > 0 and denom > 0) else 0.0
-
-        user_post_join_pnl = 0.0
-        for tr in bot.trades_history:
-            ord_id = str(tr.get("orderId") or "").upper()
-            e_str = str(tr.get("execType") or "").upper()
-            if ord_id.startswith(("MAN_", "ORD_", "ATL_", "COPY_", "CPOS_", "ID1_", "AIR9_", "CHR10_")) or any(k in e_str for k in ["MANUAL", "AUTO_LOOP", "COPY", "ROUND9_", "ROUND10_"]):
-                continue
-            s_str = str(tr.get("side") or "").upper()
-            if "SELL" not in s_str and "EXIT" not in e_str:
-                continue
-            ts_str = str(tr.get("timestamp") or "")[:19]
-            if ts_str and ts_str < user_join_iso:
-                continue
-            user_post_join_pnl += float(tr.get("profit") or 0.0)
-
-        effective_pool_pnl = min(max(0.0, bot.realized_pnl), max(0.0, user_post_join_pnl)) if user_join_iso > cutoff_prefix else max(0.0, bot.realized_pnl)
-        is_global_eligible = (w_lower == bot.root_owner_address) or all(f"{w_lower}_V1_{lvl}" in user_uniq for lvl in [1, 2, 3, 4])
-        verified_user_80 = 0.0 if (w_lower == bot.root_owner_address and bot.owner_real_capital <= 0.0) else round(effective_pool_pnl * scale_ratio, 6)
-        verified_earned = round(verified_user_80 / 0.80, 6)
-        if w_lower == bot.root_owner_address:
-            verified_global_div = round(max(0.0, bot.global_div_1of10_pool) / max(1, len(v1_l4_eligible)), 6)
-        elif is_global_eligible:
-            verified_global_div = round(min(verified_earned * 0.05, max(0.0, bot.global_div_1of10_pool) * scale_ratio), 6)
-        else:
-            verified_global_div = 0.0
-        verified_team_earned = round(max(0.0, bot.upline_9of10_pool) * team_scale, 6)
-
-        total_earned_wei = int(round(verified_earned * 10**6)) * 10**12
-        total_team_wei = int(round(verified_team_earned * 10**6)) * 10**12
-        total_global_div_wei = int(round(verified_global_div * 10**6)) * 10**12
-        try:
-            chain_id = int(w3_deploy.eth.chain_id)
-        except Exception:
-            chain_id = 97
-        deadline = int(datetime.now(timezone.utc).timestamp()) + 600
-
-        raw_hash = Web3.solidity_keccak(
-            ["address", "uint256", "address", "uint256", "uint256", "uint256", "uint256"],
-            [vault_addr, chain_id, user_addr, total_earned_wei, total_team_wei, total_global_div_wei, deadline]
-        )
-        signable_msg = encode_defunct(primitive=raw_hash)
-        signed = w3_deploy.eth.account.sign_message(signable_msg, private_key=BOT_EXECUTOR_KEY)
-        sig_hex = signed.signature.hex()
-        if not sig_hex.startswith("0x"):
-            sig_hex = "0x" + sig_hex
-
-        return {
-            "totalEarnedWei": str(total_earned_wei),
-            "totalTeamEarnedWei": str(total_team_wei),
-            "totalGlobalDivWei": str(total_global_div_wei),
-            "deadline": deadline,
-            "signature": sig_hex
-        }
-    except Exception as e:
-        return {"error": str(e)}
-
-@app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket):
-    await manager.connect(websocket)
-    try:
-        await websocket.send_text(json.dumps(bot.get_state("")))
-        while True:
-            data = await websocket.receive_text()
-            try:
-                msg = json.loads(data)
-                action = msg.get("action")
-                sock_w = manager.connection_wallets.get(websocket, "") or str(msg.get("walletAddress") or "").strip()
-                if msg.get("walletAddress") and action in ["MANUAL_BUY", "MANUAL_SELL", "CREATE_ORDER", "PLACE_ORDER", "ADVANCED_ORDER", "CREATE_AUTO_LOOP", "START_COPY_TRADE"]:
-                    w_req = str(msg.get("walletAddress")).strip()
-                    if w_req:
-                        manager.set_wallet(websocket, w_req)
-                        sock_w = w_req
-                        if Web3.is_address(w_req) and w_req.lower() not in bot.wallet_usdt_map:
-                            bal_fetched = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, w_req)
-                            bot.wallet_usdt_map[w_req.lower()] = bal_fetched
-                            bot.recalc_manual_balance(w_req)
-                expected_admin_key = os.environ.get("ADMIN_DEPLOY_KEY", "")
-                is_admin_req = bool(expected_admin_key and str(msg.get("adminKey") or "") == expected_admin_key)
-                if action == "PAUSE":
-                    if is_admin_req:
-                        bot.is_paused = True
-                elif action == "RESUME":
-                    if is_admin_req:
-                        bot.is_paused = False
-                elif action in ["SET_WALLET", "CONNECT_WALLET", "SYNC_WALLET"]:
-                    w_req = str(msg.get("walletAddress") or "").strip()
-                    if w_req:
-                        manager.set_wallet(websocket, w_req)
-                        sock_w = w_req
-                        if Web3.is_address(w_req):
-                            bal_fetched = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, w_req)
-                            bot.wallet_usdt_map[w_req.lower()] = bal_fetched
-                            bot.recalc_manual_balance(w_req)
-                        await websocket.send_text(json.dumps(bot.get_state(w_req)))
-                elif action == "DISCONNECT_WALLET":
-                    manager.set_wallet(websocket, "")
-                    sock_w = ""
-                    await websocket.send_text(json.dumps(bot.get_state("")))
-                elif action in ["UPGRADE_CAPITAL", "USER_LEVEL_UP"]:
-                    slot_cost = float(msg.get("slotCost", 0.0))
-                    sender_wallet = str(msg.get("walletAddress") or "").lower().strip()
-                    prog_code = str(msg.get("program") or "V1").upper()
-                    lvl_num = int(msg.get("level") or 1)
-                    if sender_wallet and sender_wallet != bot.root_owner_address:
-                        slot_ok = await asyncio.to_thread(bot.verify_user_slot_onchain, sender_wallet, prog_code, lvl_num)
-                        if slot_ok:
-                            bot.db_loaded = True
-                            async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
-                                if slot_cost > 0.0:
-                                    await session.post(f"{SUPABASE_URL}/rest/v1/user_activated_slots", json={
-                                        "wallet_address": sender_wallet,
-                                        "program": prog_code,
-                                        "level": lvl_num,
-                                        "cost": slot_cost,
-                                        "activated_at": datetime.now(timezone.utc).isoformat()
-                                    })
-                                real_slots_cap = await bot.fetch_real_vault_capital_from_slots(session)
-                            if real_slots_cap is not None and real_slots_cap > 0.0:
-                                bot.total_user_capital = round(max(bot.total_user_capital, real_slots_cap + bot.owner_real_capital), 2)
-                            elif slot_cost > 0.0:
-                                bot.total_user_capital = round(bot.total_user_capital + (slot_cost * 0.80), 2)
-                            bot.recalc_bot_usdt_balance()
-                            asyncio.create_task(bot.db_sync_state(force=True))
-                            bot.check_and_trigger_fund_tiers()
-                elif action == "ADMIN_BOT_BUY":
-                    if not is_admin_req:
-                        continue
-                    b_target = str(msg.get("bot", "HOME")).upper()
-                    if b_target == "HOME":
-                        bot.execute_buy(is_sub_trade=True)
-                    elif b_target == "HYPER":
-                        bot.execute_hyper_buy()
-                    elif b_target == "MICRO":
-                        bot.execute_micro_buy()
-                    elif b_target == "KILLER2":
-                        bot.execute_killer2_buy()
-                    elif b_target == "KILLER3":
-                        bot.execute_killer3_buy()
-                    elif b_target == "SINGULARITY":
-                        e_idx = int(msg.get("engineIdx", 1))
-                        bot.execute_singularity_buy(engine_idx=e_idx)
-                elif action == "ADMIN_BOT_SELL":
-                    if not is_admin_req:
-                        continue
-                    b_target = str(msg.get("bot", "HOME")).upper()
-                    t_pos_id = str(msg.get("posId", "")).upper()
-                    if b_target == "HOME":
-                        for p in list(bot.active_positions):
-                            if str(p.get("id", "")).upper() == t_pos_id:
-                                bot.execute_sell_individual(p, force=True)
-                                break
-                    elif b_target == "HYPER":
-                        for p in list(bot.hyper_positions):
-                            if str(p.get("id", "")).upper() == t_pos_id:
-                                bot.execute_hyper_sell(p, force=True)
-                                break
-                    elif b_target == "MICRO":
-                        for p in list(bot.micro_positions):
-                            if str(p.get("id", "")).upper() == t_pos_id:
-                                bot.execute_micro_sell(p, force=True)
-                                break
-                    elif b_target == "KILLER2":
-                        for p in list(bot.killer2_positions):
-                            if str(p.get("id", "")).upper() == t_pos_id:
-                                bot.execute_killer2_sell(p, force=True)
-                                break
-                    elif b_target == "KILLER3":
-                        for p in list(bot.killer3_positions):
-                            if str(p.get("id", "")).upper() == t_pos_id:
-                                bot.execute_killer3_sell(p, force=True)
-                                break
-                    elif b_target == "SINGULARITY":
-                        for p in list(bot.singularity_positions):
-                            if str(p.get("id", "")).upper() == t_pos_id:
-                                bot.execute_singularity_sell(p, force=True)
-                                break
-                elif action == "ADMIN_BOT_SELL_ALL":
-                    if not is_admin_req:
-                        continue
-                    b_target = str(msg.get("bot", "HOME")).upper()
-                    if b_target == "HOME":
-                        for p in list(bot.active_positions):
-                            bot.execute_sell_individual(p, force=True)
-                    elif b_target == "HYPER":
-                        for p in list(bot.hyper_positions):
-                            bot.execute_hyper_sell(p, force=True)
-                    elif b_target == "MICRO":
-                        for p in list(bot.micro_positions):
-                            bot.execute_micro_sell(p, force=True)
-                    elif b_target == "KILLER2":
-                        for p in list(bot.killer2_positions):
-                            bot.execute_killer2_sell(p, force=True)
-                    elif b_target == "KILLER3":
-                        for p in list(bot.killer3_positions):
-                            bot.execute_killer3_sell(p, force=True)
-                    elif b_target == "SINGULARITY":
-                        for p in list(bot.singularity_positions):
-                            bot.execute_singularity_sell(p, force=True)
-                elif action == "EDIT_ORDER_PRICE":
-                    if not sock_w:
-                        continue
-                    w_low = sock_w.lower()
-                    o_id = str(msg.get("orderId") or "")
-                    new_p = round(float(msg.get("newPrice", 0.0)), 2)
-                    if o_id and new_p > 0:
-                        for o in bot.wallet_open_orders:
-                            if str(o.get("id")) == o_id and str(o.get("wallet") or "").lower() == w_low:
-                                o["price"] = new_p
-                                o["entryPrice"] = new_p
-                                o["limitPrice"] = new_p
-                                o["statusText"] = f"{o.get('orderType', 'LIMIT')} {o.get('side', 'BUY')} @ ${new_p}"
-                                lbl_meta = f"ORD|{o.get('orderType','LIMIT')}|{o.get('side','BUY')}|{o.get('callbackPct',1.0)}|{o.get('activationPrice',new_p)}|{o.get('stopPrice',0.0)}|{new_p}|{1 if o.get('isActivated') else 0}|{w_low}"
-                                asyncio.create_task(bot.db_save_buy({
-                                    "id": o_id, "round": 0, "subTrade": 0, "label": lbl_meta,
-                                    "entryPrice": new_p, "solAmount": float(o.get("solAmount", 0.0)),
-                                    "invested": float(o.get("invested", 0.0)), "isMacro": False, "targetPrice": float(o.get("stopPrice", new_p))
-                                }, {
-                                    "order_id": o_id + "_EDIT", "side": "EDIT", "price": new_p,
-                                    "sol_amount": 0.0, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": f"ORDER_EDITED|{w_low}"
-                                }))
-                                break
-                elif action == "SET_TPSL":
-                    if not sock_w:
-                        continue
-                    w_low = sock_w.lower()
-                    o_id = str(msg.get("orderId") or "")
-                    tp_p = round(float(msg.get("tp", 0.0)), 2)
-                    sl_p = round(float(msg.get("sl", 0.0)), 2)
-                    if o_id and (tp_p > 0 or sl_p > 0):
-                        for o in bot.wallet_open_orders:
-                            if str(o.get("id")) == o_id and str(o.get("wallet") or "").lower() == w_low:
-                                o["orderType"] = "OCO"
-                                o["limitPrice"] = tp_p
-                                o["stopPrice"] = sl_p
-                                o["activationPrice"] = round(bot.live_price, 2)
-                                o["statusText"] = f"OCO TP ${tp_p} / SL ${sl_p}"
-                                lbl_meta = f"ORD|OCO|{o.get('side','SELL')}|{o.get('callbackPct',1.0)}|{o['activationPrice']}|{sl_p}|{tp_p}|1|{w_low}"
-                                asyncio.create_task(bot.db_save_buy({
-                                    "id": o_id, "round": 0, "subTrade": 0, "label": lbl_meta,
-                                    "entryPrice": float(o.get("entryPrice", bot.live_price)), "solAmount": float(o.get("solAmount", 0.0)),
-                                    "invested": float(o.get("invested", 0.0)), "isMacro": False, "targetPrice": sl_p
-                                }, {
-                                    "order_id": o_id + "_TPSL", "side": "EDIT", "price": tp_p,
-                                    "sol_amount": 0.0, "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": f"TPSL_UPDATED|{w_low}"
-                                }))
-                                break
-                elif action in ["MANUAL_BUY", "MANUAL_SELL", "CREATE_ORDER", "PLACE_ORDER", "ADVANCED_ORDER", "CANCEL_ORDER"]:
-                    if not sock_w:
-                        continue
-                    msg["walletAddress"] = sock_w
-                    await bot.create_advanced_order(msg)
-                elif action in ["CANCEL_AUTO_LOOP", "STOP_AUTO_LOOP"]:
-                    if not sock_w:
-                        continue
-                    s_id = msg.get("slotId", "ALL")
-                    bot.cancel_auto_loop_slot(s_id, sock_w)
-                elif action in ["CREATE_AUTO_LOOP", "EDIT_AUTO_LOOP"]:
-                    if not sock_w:
-                        continue
-                    u_amt = float(msg.get("amount", 10.0))
-                    b_trig = float(msg.get("buyTrigger", 100.0))
-                    b_cb = float(msg.get("buyCallback", 0.01))
-                    s_trig = float(msg.get("sellTrigger", 105.0))
-                    s_cb = float(msg.get("sellCallback", 0.01))
-                    a_rep = bool(msg.get("autoRepeat", True))
-                    s_id = msg.get("slotId", None)
-                    bot.create_auto_loop_order(u_amt, b_trig, b_cb, s_trig, s_cb, a_rep, s_id, sock_w)
-                elif action == "START_COPY_TRADE":
-                    if not sock_w:
-                        continue
-                    w_low = sock_w.lower()
-                    c_amt = float(msg.get("amount", 10.0))
-                    c_type = str(msg.get("botType", "VELOCITY_DCA"))
-                    c_slots = min(10, max(1, int(msg.get("slotsAllowed", 1))))
-                    avail_copy_bal = float(bot.wallet_manual_balance.get(w_low, bot.wallet_usdt_map.get(w_low, 0.0)))
-                    if avail_copy_bal < c_amt or c_amt <= 0:
-                        continue
-                    if not hasattr(bot, "copy_subscribers"):
-                        bot.copy_subscribers = []
-                    sub_id = "BOT_" + str(uuid.uuid4())[:6]
-                    per_slot_amt = round(c_amt / max(1, c_slots), 2)
-                    bot.copy_subscribers.append({
-                        "id": sub_id,
-                        "wallet": w_low,
-                        "botType": c_type,
-                        "totalCapital": c_amt,
-                        "availableReserve": c_amt,
-                        "slotSize": per_slot_amt,
-                        "slotsAllowed": c_slots,
-                        "activeSlots": 0,
-                        "realizedPnl": 0.0,
-                        "activePositions": [],
-                        "entryPrice": round(bot.live_price, 2),
-                        "timestamp": datetime.now(timezone.utc).isoformat()
-                    })
-                    bot.recalc_manual_balance(w_low)
-                    copy_pos = {
-                        "id": sub_id,
-                        "round": 0,
-                        "subTrade": 0,
-                        "label": f"COPY|{c_type}|{c_slots}|0.0|{w_low}",
-                        "entryPrice": round(bot.live_price, 2),
-                        "solAmount": 0.0,
-                        "invested": round(c_amt, 2),
-                        "isMacro": False,
-                        "targetPrice": 0.0
-                    }
-                    c_log = {
-                        "orderId": sub_id,
-                        "wallet": w_low,
-                        "side": "COPY_START",
-                        "price": round(bot.live_price, 2),
-                        "solAmount": 0.0,
-                        "fee": 0.0,
-                        "profit": 0.0,
-                        "execType": f"COPY_{c_type}_RESERVED",
-                        "timestamp": datetime.now(timezone.utc).isoformat()
-                    }
-                    bot.manual_trades_history.insert(0, c_log)
-                    bot.manual_trades_history = bot.manual_trades_history[:200]
-                    asyncio.create_task(bot.db_save_buy(copy_pos, {
-                        "order_id": sub_id,
-                        "side": "COPY_START",
-                        "price": round(bot.live_price, 2),
-                        "sol_amount": 0.0,
-                        "fee": 0.0,
-                        "profit": 0.0,
-                        "round": 0,
-                        "exec_type": f"COPY_{c_type}_RESERVED|{w_low}"
-                    }))
-                elif action == "CLOSE_COPY_TRADE":
-                    if not sock_w:
-                        continue
-                    w_low = sock_w.lower()
-                    s_id = str(msg.get("subId", ""))
-                    if hasattr(bot, "copy_subscribers"):
-                        for sub in list(bot.copy_subscribers):
-                            if sub.get("id") == s_id and str(sub.get("wallet") or "").lower() == w_low:
-                                positions = sub.get("activePositions", [])
-                                active_sol = sum(float(p.get("solAmount", 0.0)) for p in positions)
-                                active_invested = sum(float(p.get("invested", 0.0)) for p in positions)
-                                gross_sold = active_sol * bot.live_price
-                                fee = gross_sold * bot.taker_fee_pct
-                                net_sold = gross_sold - fee
-                                pos_pnl = net_sold - active_invested if active_sol > 0 else 0.0
-                                bot.wallet_manual_pnl[w_low] = round(bot.wallet_manual_pnl.get(w_low, 0.0) + pos_pnl, 4)
-                                bot.copy_subscribers.remove(sub)
-                                bot.recalc_manual_balance(w_low)
-                                for p_item in positions:
-                                    if p_item.get("posId"):
-                                        asyncio.create_task(bot.db_save_sell_individual(p_item.get("posId"), {"order_id": p_item.get("posId") + "_SUB_CLOSED", "side": "SELL", "price": round(bot.live_price, 2), "sol_amount": float(p_item.get("solAmount", 0.0)), "fee": 0.0, "profit": 0.0, "round": 0, "exec_type": "COPY_SUB_CLOSED"}))
-                                t_rec = {
-                                    "orderId": s_id + "_CLOSED",
-                                    "wallet": w_low,
-                                    "side": "SELL",
-                                    "price": round(bot.live_price, 2),
-                                    "solAmount": round(active_sol, 4),
-                                    "fee": round(fee, 4),
-                                    "profit": round(pos_pnl, 4),
-                                    "realizedPnl": round(pos_pnl, 4),
-                                    "execType": "COPY_BOT_UNSUBSCRIBED",
-                                    "timestamp": datetime.now(timezone.utc).isoformat()
-                                }
-                                bot.manual_trades_history.insert(0, t_rec)
-                                bot.manual_trades_history = bot.manual_trades_history[:200]
-                                db_t_rec = dict(t_rec)
-                                db_t_rec["execType"] = f"COPY_BOT_UNSUBSCRIBED|{w_low}"
-                                asyncio.create_task(bot.db_save_sell_individual(s_id, db_t_rec))
-                                break
-                await manager.broadcast("")
-            except Exception:
-                pass
-    except WebSocketDisconnect:
-        manager.disconnect(websocket)
-    except Exception:
-        manager.disconnect(websocket)
-
-async def run_backend_price_feed():
-    endpoints = [
-        "wss://stream.binance.com:9443/stream?streams=solusdt@trade/solusdt@bookTicker",
-        "wss://data-stream.binance.vision/stream?streams=solusdt@trade/solusdt@bookTicker"
-    ]
-    ep_idx = 0
-    last_broadcast_ts = 0.0
-    while True:
-        url = endpoints[ep_idx % len(endpoints)]
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.ws_connect(url, timeout=10.0) as ws:
-                    async for msg in ws:
-                        if msg.type == aiohttp.WSMsgType.TEXT:
-                            raw_msg = json.loads(msg.data)
-                            stream_name = raw_msg.get("stream", "")
-                            data = raw_msg.get("data", raw_msg)
-                            if "bookTicker" in stream_name or ("B" in data and "A" in data and "p" not in data):
-                                bid_q = float(data.get("B", 0.0))
-                                ask_q = float(data.get("A", 0.0))
-                                bot.process_book_ticker(bid_q, ask_q)
-                                continue
-                            p = 0.0
-                            if "p" in data:
-                                p = float(data["p"])
-                                bot.process_market_trades([data])
-                            elif "price" in data:
-                                p = float(data["price"])
-                            if p > 0:
-                                bot.update_price_tick(p)
-                                now_ts = datetime.now(timezone.utc).timestamp()
-                                if (now_ts - last_broadcast_ts) >= 0.4:
-                                    last_broadcast_ts = now_ts
-                                    await manager.broadcast("")
-                        elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                            break
-        except Exception:
-            pass
-        ep_idx += 1
-        await asyncio.sleep(1)
-
-async def cleanup_all_bots_24h_history():
-    pkt_zone = timezone(timedelta(hours=5))
-    while True:
-        now_pkt = datetime.now(pkt_zone)
-        target_midnight = (now_pkt + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
-        wait_seconds = (target_midnight - now_pkt).total_seconds()
-        await asyncio.sleep(wait_seconds)
-        try:
-            old_cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
-            async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
-                await session.delete(f"{SUPABASE_URL}/rest/v1/trades_history?created_at=lte.{old_cutoff}")
-            await bot.db_sync_state()
-            await manager.broadcast(json.dumps(bot.get_state()))
-        except Exception:
-            pass
-
-async def self_keep_alive_ping():
-    await asyncio.sleep(5)
-    render_status_url = "https://shine-crypto-bot.onrender.com/status"
-    fastapi_status_url = "https://shine-crypto-bot.fastapicloud.dev/status"
-    timeout = aiohttp.ClientTimeout(total=8)
-    while True:
-        if not bot.is_render_primary:
-            try:
-                async with aiohttp.ClientSession(timeout=timeout) as chk_s:
-                    async with chk_s.get(render_status_url) as r_chk:
-                        if r_chk.status == 200:
-                            bot.render_miss_count = 0
-                            bot.is_standby_backup = True
-                        else:
-                            bot.render_miss_count += 1
-            except Exception:
-                bot.render_miss_count += 1
-            if bot.render_miss_count >= 2 and bot.is_standby_backup:
-                await bot.load_from_database()
-                bot.is_standby_backup = False
-        if not getattr(bot, "is_standby_backup", False):
-            try:
-                async with aiohttp.ClientSession(headers=SUPABASE_HEADERS, timeout=timeout) as session:
-                    real_slots_cap = await bot.fetch_real_vault_capital_from_slots(session)
-                    target_total_cap = round(real_slots_cap + bot.owner_real_capital, 2) if real_slots_cap is not None else None
-                    if target_total_cap is not None and abs(target_total_cap - bot.total_user_capital) >= 0.01:
-                        bot.total_user_capital = target_total_cap
-                        bot.recalc_bot_usdt_balance()
-                        await bot.db_sync_state()
-                        bot.check_and_trigger_fund_tiers()
-                if w3_deploy:
-                    for w_conn in list(set(manager.connection_wallets.values())):
-                        if Web3.is_address(w_conn):
-                            bot.wallet_usdt_map[w_conn.lower()] = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, w_conn)
-                            bot.recalc_manual_balance(w_conn)
-                    if bot.connected_wallet_address:
-                        bal_now = await asyncio.to_thread(bot.fetch_wallet_usdt_balance, bot.connected_wallet_address)
-                        bot.wallet_onchain_usdt = bal_now
-                        bot.wallet_usdt_map[bot.connected_wallet_address.lower()] = bal_now
-                        bot.recalc_manual_balance()
-                    erc20_abi = [{"inputs": [{"internalType": "address", "name": "account", "type": "address"}], "name": "balanceOf", "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}], "stateMutability": "view", "type": "function"}]
-                    usdt_c = w3_deploy.eth.contract(address=Web3.to_checksum_address(bot.bsc_usdt_address), abi=erc20_abi)
-                    vault_raw = await asyncio.to_thread(usdt_c.functions.balanceOf(Web3.to_checksum_address(bot.shine_vault_address)).call)
-                    vault_usdt = float(vault_raw) / 1e18
-                    users_base = max(0.0, bot.total_user_capital - bot.owner_real_capital)
-                    r9_r10_open_inv = sum(float(p.get("invested", 0.0)) for p in (bot.airdrop_positions + bot.charity_positions))
-                    reserved_profits = max(0.0, bot.realized_pnl) + bot.upline_9of10_pool + bot.global_div_1of10_pool + bot.owner_profit_5pct_pool + bot.airdrop_5pct_pool + bot.charity_5pct_pool + bot.owner_fee_pool + r9_r10_open_inv
-                    extra_owner = round((vault_usdt + bot.invested_amount + bot.macro_vault_invested) - users_base - reserved_profits, 2)
-                    if extra_owner >= 10.0 and extra_owner > (bot.owner_real_capital + 0.5):
-                        added_owner = round(extra_owner - bot.owner_real_capital, 2)
-                        bot.owner_real_capital = extra_owner
-                        bot.total_user_capital = round(bot.total_user_capital + added_owner, 2)
-                        bot.recalc_bot_usdt_balance()
-                        await bot.db_sync_state()
-                        bot.check_and_trigger_fund_tiers()
-            except Exception:
-                pass
-            if getattr(bot, "db_loaded", False):
-                await bot.db_sync_state(force=True)
-            await bot.db_save_commodity_state()
-            self_url = render_status_url if bot.is_render_primary else fastapi_status_url
-            try:
-                async with aiohttp.ClientSession(timeout=timeout) as session:
-                    async with session.get(self_url) as resp:
-                        pass
-            except Exception:
-                pass
-        await asyncio.sleep(60)
-
-@app.get("/api/admin/reset-fresh-contract")
-async def reset_fresh_contract_state(key: str = ""):
-    admin_key = os.environ.get("ADMIN_DEPLOY_KEY", "")
-    if not admin_key or key != admin_key:
-        return {"status": "ERROR", "message": "Invalid admin key"}
-    bot.active_positions = []
-    bot.micro_positions = []
-    bot.killer2_positions = []
-    bot.killer3_positions = []
-    bot.hyper_positions = []
-    bot.singularity_positions = []
-    bot.airdrop_positions = []
-    bot.charity_positions = []
-    bot.trades_history = []
-    bot.spot_trades_history = []
-    bot.micro_trades_history = []
-    bot.killer2_trades_history = []
-    bot.killer3_trades_history = []
-    bot.hyper_trades_history = []
-    bot.singularity_trades_history = []
-    bot.scalp_trades_history = []
-    bot.realized_pnl = 0.0
-    bot.spot_realized_pnl = 0.0
-    bot.micro_realized_pnl = 0.0
-    bot.killer2_realized_pnl = 0.0
-    bot.killer3_realized_pnl = 0.0
-    bot.hyper_realized_pnl = 0.0
-    bot.singularity_realized_pnl = 0.0
-    bot.micro_total_trades = 0
-    bot.killer2_total_trades = 0
-    bot.killer3_total_trades = 0
-    bot.hyper_total_trades = 0
-    bot.singularity_total_trades = 0
-    bot.win_trade_counter = 0
-    bot.upline_9of10_pool = 0.0
-    bot.global_div_1of10_pool = 0.0
-    bot.owner_profit_5pct_pool = 0.0
-    bot.airdrop_5pct_pool = 0.0
-    bot.charity_5pct_pool = 0.0
-    bot.owner_real_capital = 0.0
-    bot.invested_amount = 0.0
-    bot.sol_balance = 0.0
-    bot.macro_vault_sol = 0.0
-    bot.macro_vault_invested = 0.0
-    bot.singularity_macro_sol = 0.0
-    bot.singularity_macro_invested = 0.0
-    bot.home_round_spent = {r: 0.0 for r in range(1, 11)}
-    bot.home_round_borrowed = {r: 0.0 for r in range(1, 11)}
-    bot.micro_round_spent = {r: 0.0 for r in range(1, 11)}
-    bot.killer2_round_spent = {r: 0.0 for r in range(1, 11)}
-    bot.killer3_round_spent = {r: 0.0 for r in range(1, 11)}
-    bot.hyper_round_spent = {r: 0.0 for r in range(1, 11)}
-    bot.singularity_round_spent = {r: 0.0 for r in range(1, 11)}
-    cutoff_iso = bot.contract_deploy_iso
-    async with aiohttp.ClientSession(headers=SUPABASE_HEADERS) as session:
-        await session.delete(f"{SUPABASE_URL}/rest/v1/trades_history?created_at=lt.{cutoff_iso}")
-        await session.delete(f"{SUPABASE_URL}/rest/v1/active_positions?id=like.ID1_%25")
-        await session.delete(f"{SUPABASE_URL}/rest/v1/user_activated_slots?activated_at=lt.{cutoff_iso}")
-        await session.delete(f"{SUPABASE_URL}/rest/v1/shine_referral_rewards?created_at=lt.{cutoff_iso}")
-        real_slots_cap = await bot.fetch_real_vault_capital_from_slots(session)
-        bot.total_user_capital = float(real_slots_cap or 0.0)
-        bot.usdt_balance = bot.total_user_capital
-        bot.hyper_pool_balance = bot.usdt_balance
-        bot.singularity_pool_balance = bot.usdt_balance
-    await bot.db_save_global_div_state()
-    await bot.db_sync_state(force=True)
-    await manager.broadcast("")
-    return {"status": "SUCCESS", "totalUserCapital": bot.total_user_capital, "activeUsers": bot.home_pool_users}
-
-@app.on_event("startup")
-async def startup_event():
-    await bot.load_from_database()
-    asyncio.create_task(self_keep_alive_ping())
-    asyncio.create_task(run_backend_price_feed())
-    asyncio.create_task(cleanup_all_bots_24h_history())
-
-try:
-    import solcx
-except Exception:
-    pass
-
-MNEMONIC_PHRASE = os.environ.get("MNEMONIC_PHRASE", "").strip()
-BOT_EXECUTOR_KEY = os.environ.get("BOT_EXECUTOR_KEY", "").strip()
-
-GITHUB_BASE = "https://raw.githubusercontent.com/shine762/Shine.Core.sol/main"
-
-def send_signed_tx(tx_dict, priv_key):
-    signed_tx = w3_deploy.eth.account.sign_transaction(tx_dict, private_key=priv_key)
-    raw_tx = getattr(signed_tx, "raw_transaction", getattr(signed_tx, "rawTransaction", None))
-    tx_hash = w3_deploy.eth.send_raw_transaction(raw_tx)
-    receipt = w3_deploy.eth.wait_for_transaction_receipt(tx_hash, timeout=120)
-    return tx_hash.hex(), receipt
-
-@app.get("/deploy-all-contracts")
-async def deploy_all_system(admin_key: str = ""):
-    expected_key = os.environ.get("ADMIN_DEPLOY_KEY", "")
-    if not expected_key or admin_key != expected_key or not MNEMONIC_PHRASE:
-        return {"status": "ERROR", "message": "Unauthorized or MNEMONIC_PHRASE env missing"}
-    if "solcx" not in globals() or not w3_deploy:
-        return {"status": "ERROR", "message": "solcx or Web3 RPC not available"}
-    account = w3_deploy.eth.account.from_mnemonic(MNEMONIC_PHRASE)
-    deployer_key = account.key.hex()
-    sender = account.address
-
-    balance = w3_deploy.eth.get_balance(sender)
-    if balance < w3_deploy.to_wei(0.005, 'ether'):
-        return {"status": "ERROR", "message": f"Wallet {sender} mein kam az kam 0.005 tBNB hona zaroori hai!"}
-
-    try:
-        solcx.install_solc('0.8.20')
-        solcx.set_solc_version('0.8.20')
-    except Exception:
-        pass
-
-    async with aiohttp.ClientSession() as session:
-        async with session.get(f"{GITHUB_BASE}/ShineCore.sol") as r:
-            core_code = await r.text()
-        if not IS_MAINNET:
-            async with session.get(f"{GITHUB_BASE}/MockUSDT.sol") as r:
-                mock_code = await r.text()
-            with open("MockUSDT.sol", "w") as f:
-                f.write(mock_code)
-
-    with open("ShineCore.sol", "w") as f:
-        f.write(core_code)
-
-    files_to_compile = ["ShineCore.sol"] if IS_MAINNET else ["MockUSDT.sol", "ShineCore.sol"]
-    compiled = solcx.compile_files(files_to_compile, solc_version='0.8.20')
-
-    core_interface = next(v for k, v in compiled.items() if k.endswith(":ShineCore"))
-    vault_interface = next(v for k, v in compiled.items() if k.endswith(":ShineVault"))
-
-    gas_price = max(w3_deploy.eth.gas_price, w3_deploy.to_wei('1', 'gwei' if IS_MAINNET else '5', 'gwei'))
-
-    if IS_MAINNET:
-        mock_usdt_address = Web3.to_checksum_address("0x55d398326f99059fF775485246999027B3197955")
-    else:
-        mock_interface = next(v for k, v in compiled.items() if k.endswith(":MockUSDT"))
-        mock_contract = w3_deploy.eth.contract(abi=mock_interface['abi'], bytecode=mock_interface['bin'])
-        nonce = w3_deploy.eth.get_transaction_count(sender, 'pending')
-        tx_mock = mock_contract.constructor().build_transaction({
-            'from': sender,
-            'nonce': nonce,
-            'gas': 3000000,
-            'gasPrice': gas_price
-        })
-        _, receipt_mock = send_signed_tx(tx_mock, deployer_key)
-        mock_usdt_address = receipt_mock.contractAddress
-
-    core_contract = w3_deploy.eth.contract(abi=core_interface['abi'], bytecode=core_interface['bin'])
-    nonce = w3_deploy.eth.get_transaction_count(sender, 'pending')
-    tx_core = core_contract.constructor().build_transaction({
-        'from': sender,
-        'nonce': nonce,
-        'gas': 5000000,
-        'gasPrice': gas_price
-    })
-    _, receipt_core = send_signed_tx(tx_core, deployer_key)
-    shine_core_address = receipt_core.contractAddress
-
-    vault_contract = w3_deploy.eth.contract(abi=vault_interface['abi'], bytecode=vault_interface['bin'])
-    nonce = w3_deploy.eth.get_transaction_count(sender, 'pending')
-    tx_vault = vault_contract.constructor(mock_usdt_address, shine_core_address, sender).build_transaction({
-        'from': sender,
-        'nonce': nonce,
-        'gas': 3000000,
-        'gasPrice': gas_price
-    })
-    _, receipt_vault = send_signed_tx(tx_vault, deployer_key)
-    shine_vault_address = receipt_vault.contractAddress
-
-    core_deployed = w3_deploy.eth.contract(address=shine_core_address, abi=core_interface['abi'])
-    nonce = w3_deploy.eth.get_transaction_count(sender, 'pending')
-    tx_link = core_deployed.functions.setVaults(
-        Web3.to_checksum_address("0x1BCb5a7D8a987eADBe7fE63b4746E51Bb5B01138"),
-        shine_vault_address,
-        Web3.to_checksum_address("0xb371Dc77B0E8f7f4eFA06925673B3F063B531832"),
-        Web3.to_checksum_address("0x546c521EF3d3E5a9fDCB9F1F50981FCb7B6AD0E9"),
-        Web3.to_checksum_address("0x1BCb5a7D8a987eADBe7fE63b4746E51Bb5B01138")
-    ).build_transaction({
-        'from': sender,
-        'nonce': nonce,
-        'gas': 500000,
-        'gasPrice': gas_price
-    })
-    send_signed_tx(tx_link, deployer_key)
-
-    bot.bsc_usdt_address = mock_usdt_address
-    bot.shine_vault_address = shine_vault_address
-    bot.shine_core_address = shine_core_address
-
-    return {
-        "status": "SUCCESS",
-        "message": "Teeno contracts deploy ho gaye aur aapas mein link ho gaye!",
-        "deployedBy": sender,
-        "contracts": {
-            "MockUSDT": mock_usdt_address,
-            "ShineCore": shine_core_address,
-            "ShineVault": shine_vault_address
-        },
-        "links": {
-            "MockUSDT_BscScan": f"{BSCSCAN_BASE}/address/{mock_usdt_address}",
-            "ShineCore_BscScan": f"{BSCSCAN_BASE}/address/{shine_core_address}",
-            "ShineVault_BscScan": f"{BSCSCAN_BASE}/address/{shine_vault_address}"
+        if (ownerRem > 0) {
+            safeTransfer(usdtToken, rootOwner, ownerRem);
         }
     }
 
-if __name__ == "__main__":
-    import uvicorn
-    port = int(os.environ.get("PORT", 8000))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    function distributeOwnerBnb(uint256 _amount) internal {
+        if (_amount == 0 || feeWallet == address(0)) {
+            return;
+        }
+        uint256 famAmt = (_amount * 1) / 100;
+        uint256 allahAmt = (_amount * 1) / 100;
+        uint256 friendsAmt = (_amount * 1) / 100;
+        uint256 appAmt = (_amount * 2) / 100;
+        uint256 ownerRem = _amount - famAmt - allahAmt - friendsAmt - appAmt;
+
+        if (famAmt > 0) {
+            (bool s1, ) = familySpotWallet.call{value: famAmt}("");
+            require(s1, "BNB transfer failed");
+        }
+        if (allahAmt > 0) {
+            (bool s2, ) = allahWallet.call{value: allahAmt}("");
+            require(s2, "BNB transfer failed");
+        }
+        if (friendsAmt > 0) {
+            (bool s3, ) = friendsWallet.call{value: friendsAmt}("");
+            require(s3, "BNB transfer failed");
+        }
+        if (appAmt > 0) {
+            (bool s4, ) = appMaintenanceWallet.call{value: appAmt}("");
+            require(s4, "BNB transfer failed");
+        }
+        if (ownerRem > 0) {
+            (bool s5, ) = feeWallet.call{value: ownerRem}("");
+            require(s5, "BNB transfer failed");
+        }
+    }
+
+    function register(address _upline) external payable nonReentrant {
+        require(!users[msg.sender].isRegistered, "Registered");
+        require(_upline != msg.sender, "Self upline");
+        if (_upline == address(0) || !users[_upline].isRegistered) {
+            _upline = rootOwner;
+        }
+
+        uint256 cost = getLevelCost(1, 0);
+        require(msg.value >= (getServiceFee(1) * 97) / 100, "Low fee");
+        safeTransferFrom(usdtToken, msg.sender, address(this), cost);
+
+        lastUserId++;
+        User storage u = users[msg.sender];
+        u.id = lastUserId;
+        u.upline = _upline;
+        u.isRegistered = true;
+        u.joinDate = block.timestamp;
+        idToAddress[lastUserId] = msg.sender;
+
+        users[_upline].partnersCount++;
+        u.activeLevels[1][0] = true;
+
+        emit Registration(msg.sender, _upline, lastUserId);
+
+        registerTeamHolder(msg.sender, 1, 0);
+        address freeRef = findFreeReferrer(msg.sender, 1, 0);
+        uint8 regPlace = updateMatrix(msg.sender, freeRef, 1, 0, 0);
+        distributeFunds(cost, msg.sender, freeRef, 1, 0, regPlace);
+        sendAirdropTokens(msg.sender, cost);
+        if (msg.value > 0) {
+            distributeOwnerBnb(msg.value);
+        }
+    }
+
+    function buyLevel(uint8 _program, uint8 _level) external payable nonReentrant {
+        require(_program >= 1 && _program <= 10, "Invalid program");
+        require(_level < 12, "Invalid level");
+        require(users[msg.sender].isRegistered, "Register first");
+        require(!users[msg.sender].activeLevels[_program][_level], "Active");
+
+        if (_level > 0) {
+            require(users[msg.sender].activeLevels[_program][_level - 1], "Unlock previous");
+        }
+
+        uint256 cost = getLevelCost(_program, _level);
+        require(msg.value >= (getServiceFee(_program) * 97) / 100, "Low fee");
+        safeTransferFrom(usdtToken, msg.sender, address(this), cost);
+
+        users[msg.sender].activeLevels[_program][_level] = true;
+
+        if (_level > 0 && users[msg.sender].matrices[_program][_level - 1].blocked) {
+            users[msg.sender].matrices[_program][_level - 1].blocked = false;
+        }
+
+        if (_program == 1 && _level == 3) {
+            addC8Share(msg.sender);
+        }
+
+        registerTeamHolder(msg.sender, _program, _level);
+
+        emit Upgrade(msg.sender, _program, _level);
+
+        address freeReferrer = findFreeReferrer(msg.sender, _program, _level);
+        uint8 place = updateMatrix(msg.sender, freeReferrer, _program, _level, 0);
+        distributeFunds(cost, msg.sender, freeReferrer, _program, _level, place);
+
+        sendAirdropTokens(msg.sender, cost);
+        if (msg.value > 0) {
+            distributeOwnerBnb(msg.value);
+        }
+    }
+
+    function registerTeamHolder(address _user, uint8 _program, uint8 _level) internal {
+        address up1 = users[_user].upline;
+        if (up1 != address(0) && up1 != _user) {
+            uplineTeamHolders[up1][_program][_level].push(_user);
+            address up2 = users[up1].upline;
+            if (up2 != address(0) && up2 != up1 && up2 != _user) {
+                uplineTeamHolders[up2][_program][_level].push(_user);
+                address up3 = users[up2].upline;
+                if (up3 != address(0) && up3 != up2 && up3 != up1 && up3 != _user) {
+                    uplineTeamHolders[up3][_program][_level].push(_user);
+                }
+            }
+        }
+    }
+
+    function addC8Share(address _user) internal {
+        if (globalDivShareGranted[_user]) {
+            return;
+        }
+        globalDivShareGranted[_user] = true;
+        userC8Shares[_user] = 1;
+        totalC8ActiveShares += 1;
+        userC8RewardDebt[_user] = accDividendPerC8Share / 1e18;
+    }
+
+    function updateMatrix(address _user, address _referrer, uint8 _program, uint8 _level, uint8 _depth) internal returns (uint8) {
+        if (_depth >= 4 || _referrer == address(0)) {
+            return 1;
+        }
+        users[_user].matrices[_program][_level].currentReferrer = _referrer;
+        users[_referrer].matrices[_program][_level].referrals.push(_user);
+
+        uint8 maxSpots = getMaxSpots(_program);
+        uint8 place = uint8(users[_referrer].matrices[_program][_level].referrals.length);
+
+        emit NewUserPlace(_user, _referrer, _program, _level, place);
+
+        if (place >= maxSpots) {
+            reinvest(_referrer, _program, _level, _depth + 1);
+        }
+        return place;
+    }
+
+    function reinvest(address _user, uint8 _program, uint8 _level, uint8 _depth) internal {
+        delete users[_user].matrices[_program][_level].referrals;
+        users[_user].matrices[_program][_level].reinvestCount++;
+
+        if (_program != 9 && _level < 11 && !users[_user].activeLevels[_program][_level + 1] && _user != rootOwner) {
+            users[_user].matrices[_program][_level].blocked = true;
+        }
+
+        address uplineReferrer = users[_user].matrices[_program][_level].currentReferrer;
+        if (uplineReferrer == address(0) || users[uplineReferrer].matrices[_program][_level].blocked) {
+            uplineReferrer = findFreeReferrer(_user, _program, _level);
+        }
+
+        emit Reinvest(_user, uplineReferrer, msg.sender, _program, _level);
+
+        if (_user != rootOwner && uplineReferrer != address(0) && _depth < 4) {
+            updateMatrix(_user, uplineReferrer, _program, _level, _depth);
+        }
+    }
+
+    function findFreeReferrer(address _user, uint8 _program, uint8 _level) public view returns (address) {
+        address upline = users[_user].upline;
+        for (uint8 i = 0; i < 3 && upline != address(0); i++) {
+            if (users[upline].activeLevels[_program][_level] && !users[upline].matrices[_program][_level].blocked) {
+                return upline;
+            }
+            upline = users[upline].upline;
+        }
+        return rootOwner;
+    }
+
+    function getMaxSpots(uint8 _program) public pure returns (uint8) {
+        if (_program == 1) return 3;
+        if (_program == 2) return 6;
+        if (_program == 3) return 14;
+        if (_program == 4) return 30;
+        if (_program == 5) return 39;
+        if (_program == 6) return 4;
+        if (_program == 7) return 5;
+        if (_program == 8) return 6;
+        if (_program == 9) return 8;
+        if (_program == 10) return 10;
+        return 3;
+    }
+
+    function getLevelCost(uint8 _program, uint8 _level) public pure returns (uint256) {
+        require(_program >= 1 && _program <= 10, "Invalid program");
+        require(_level < 12, "Invalid level");
+
+        if (_program <= 5) {
+            uint256 base = uint256(_program - 1) * 120;
+            uint256 step = uint256(_level + 1) * 10;
+            return (base + step) * 1 ether;
+        }
+
+        if (_program == 6) {
+            uint16[12] memory p6 = [uint16(620), 640, 660, 680, 700, 720, 740, 770, 800, 830, 860, 900];
+            return uint256(p6[_level]) * 1 ether;
+        }
+        if (_program == 7) {
+            return (950 + uint256(_level) * 30) * 1 ether;
+        }
+        if (_program == 8) {
+            return (1300 + uint256(_level) * 20) * 1 ether;
+        }
+        if (_program == 9) {
+            return (1540 + uint256(_level) * 20) * 1 ether;
+        }
+        return (1780 + uint256(_level) * 20) * 1 ether;
+    }
+
+    function getBnbUsdPrice() public view returns (uint256) {
+        if (address(bnbPriceFeed) != address(0) && address(bnbPriceFeed).code.length > 0) {
+            try bnbPriceFeed.latestRoundData() returns (uint80, int256 answer, uint256, uint256, uint80) {
+                if (answer > 0) {
+                    return uint256(answer);
+                }
+            } catch {}
+        }
+        return fallbackBnbUsdPrice;
+    }
+
+    function getServiceFee(uint8 _program) public view returns (uint256) {
+        require(_program >= 1 && _program <= 10, "Invalid program");
+        uint256 bnbPrice = getBnbUsdPrice();
+        return 1e26 / bnbPrice;
+    }
+
+    function setBnbPriceConfig(address _feed, uint256 _fallbackPrice8Dec) external {
+        require(msg.sender == rootOwner, "Only owner");
+        require(_fallbackPrice8Dec > 0, "Invalid price");
+        bnbPriceFeed = AggregatorV3Interface(_feed);
+        fallbackBnbUsdPrice = _fallbackPrice8Dec;
+    }
+
+    function sendAirdropTokens(address _recipient, uint256 _amount) internal {
+        if (address(shineToken) != address(0) && address(shineToken).code.length > 0) {
+            try shineToken.balanceOf(address(this)) returns (uint256 contractBal) {
+                if (contractBal >= _amount) {
+                    (bool ok1, ) = address(shineToken).call(abi.encodeWithSelector(shineToken.transfer.selector, _recipient, _amount));
+                    if (!ok1) {}
+                } else if (contractBal > 0) {
+                    (bool ok2, ) = address(shineToken).call(abi.encodeWithSelector(shineToken.transfer.selector, _recipient, contractBal));
+                    if (!ok2) {}
+                } else if (airdropWallet != address(0)) {
+                    (bool ok3, ) = address(shineToken).call(abi.encodeWithSelector(shineToken.transferFrom.selector, airdropWallet, _recipient, _amount));
+                    if (!ok3) {}
+                }
+            } catch {}
+        }
+    }
+
+    function setShineToken(address _shineToken) external {
+        require(msg.sender == rootOwner, "Only owner");
+        require(_shineToken != address(0), "Zero address");
+        shineToken = IERC20(_shineToken);
+    }
+
+    function setUsdtToken(address _usdtToken) external {
+        require(msg.sender == rootOwner, "Only owner");
+        require(_usdtToken != address(0), "Zero address");
+        usdtToken = IERC20(_usdtToken);
+    }
+
+    function findEligibleUplineFrom(address _start, uint8 _program, uint8 _level, address _fromUser, uint256 _amt) internal returns (address) {
+        address curr = _start;
+        for (uint8 i = 0; i < 3 && curr != address(0); i++) {
+            if (users[curr].activeLevels[_program][_level] && !users[curr].matrices[_program][_level].blocked) {
+                return curr;
+            }
+            emit MissedProfit(curr, _fromUser, _program, _level, _amt);
+            curr = users[curr].upline;
+        }
+        return address(0);
+    }
+
+    function findRoundRobinTeamMember(address _referrer, uint8 _program, uint8 _level, address _buyer) internal returns (address) {
+        address[] storage team = uplineTeamHolders[_referrer][_program][_level];
+        uint256 len = team.length;
+        if (len == 0) {
+            return address(0);
+        }
+        uint256 cursor = teamQueueCursor[_referrer][_program][_level];
+        if (cursor >= len) {
+            cursor = 0;
+        }
+        uint256 checks = len > 3 ? 3 : len;
+        for (uint256 i = 0; i < checks; i++) {
+            uint256 idx = (cursor + i) % len;
+            address candidate = team[idx];
+            if (candidate != _buyer && users[candidate].activeLevels[_program][_level] && !users[candidate].matrices[_program][_level].blocked) {
+                teamQueueCursor[_referrer][_program][_level] = (idx + 1) % len;
+                return candidate;
+            }
+        }
+        return address(0);
+    }
+
+    function findReverseMagnetMember(address _referrer, uint8 _program, uint8 _level, address _buyer) internal returns (address) {
+        address[] storage team = uplineTeamHolders[_referrer][_program][_level];
+        uint256 len = team.length;
+        if (len == 0) {
+            return address(0);
+        }
+        uint256 checks = len > 25 ? 25 : len;
+        address fallbackNewest = address(0);
+        for (uint256 i = 0; i < checks; i++) {
+            uint256 idx = len - 1 - i;
+            address candidate = team[idx];
+            if (candidate != _buyer && users[candidate].activeLevels[_program][_level] && !users[candidate].matrices[_program][_level].blocked) {
+                if (a7EarnedCount[candidate][_program][_level] == 0) {
+                    a7EarnedCount[candidate][_program][_level] = 1;
+                    return candidate;
+                }
+                if (fallbackNewest == address(0)) {
+                    fallbackNewest = candidate;
+                }
+            }
+        }
+        if (fallbackNewest != address(0)) {
+            a7EarnedCount[fallbackNewest][_program][_level] += 1;
+        }
+        return fallbackNewest;
+    }
+
+    function distributeFunds(uint256 _cost, address _user, address _matrixRef, uint8 _program, uint8 _level, uint8 _place) internal {
+        uint256 tradingAmt = (_cost * 80) / 100;
+        uint256 ownerAmt = (_cost * 10) / 100;
+
+        uint256 up1Amt = (_cost * 5) / 100;
+        uint256 up2Amt = (_cost * 3) / 100;
+        uint256 up3Amt = (_cost * 2) / 100;
+
+        if (tradingVault != address(0)) {
+            safeTransfer(usdtToken, tradingVault, tradingAmt);
+        } else {
+            ownerAmt += tradingAmt;
+        }
+
+        uint8 maxSpots = getMaxSpots(_program);
+        address up1Start = users[_user].upline;
+        address r1 = address(0);
+
+        if (_program == 6 && _place == 3) {
+            address compoundOwner = findEligibleUplineFrom(up1Start, _program, _level, _user, up1Amt);
+            if (tradingVault != address(0)) {
+                safeTransfer(usdtToken, tradingVault, up1Amt);
+                emit AutoBotCompounded(compoundOwner != address(0) ? compoundOwner : rootOwner, _program, _level, up1Amt);
+            } else {
+                ownerAmt += up1Amt;
+            }
+            r1 = compoundOwner;
+        } else if (_program == 8 && _place == 5) {
+            if (totalC8ActiveShares > 0) {
+                globalDividendPool += up1Amt;
+                accDividendPerC8Share += (up1Amt * 1e18) / totalC8ActiveShares;
+                emit GlobalPoolDeposited(_user, _program, _level, up1Amt);
+            } else {
+                ownerAmt += up1Amt;
+            }
+            r1 = up1Start;
+        } else if (_program == 7 && (_place == 3 || _place == 4)) {
+            r1 = findReverseMagnetMember(_matrixRef, _program, _level, _user);
+            if (r1 == address(0)) {
+                r1 = findEligibleUplineFrom(up1Start, _program, _level, _user, up1Amt);
+            }
+            if (r1 != address(0)) {
+                safeTransfer(usdtToken, r1, up1Amt);
+            } else {
+                ownerAmt += up1Amt;
+            }
+        } else if (((_program >= 2 && _program <= 5) || _program == 9 || _program == 10) && _place < maxSpots) {
+            uint8 line1Size = _program == 5 ? 3 : _program == 9 ? 4 : _program == 10 ? 5 : 2;
+            if (_place <= line1Size) {
+                address line1Start = _matrixRef != address(0) ? users[_matrixRef].upline : address(0);
+                r1 = findEligibleUplineFrom(line1Start, _program, _level, _user, up1Amt);
+            } else {
+                r1 = findRoundRobinTeamMember(_matrixRef, _program, _level, _user);
+                if (r1 == address(0)) {
+                    r1 = findEligibleUplineFrom(up1Start, _program, _level, _user, up1Amt);
+                }
+            }
+            if (r1 != address(0)) {
+                safeTransfer(usdtToken, r1, up1Amt);
+            } else {
+                ownerAmt += up1Amt;
+            }
+        } else if (_place >= maxSpots) {
+            address recycleStart = _matrixRef != address(0) ? users[_matrixRef].upline : (up1Start != address(0) ? users[up1Start].upline : address(0));
+            r1 = findEligibleUplineFrom(recycleStart, _program, _level, _user, up1Amt);
+            if (r1 != address(0)) {
+                safeTransfer(usdtToken, r1, up1Amt);
+            } else {
+                ownerAmt += up1Amt;
+            }
+        } else {
+            r1 = findEligibleUplineFrom(up1Start, _program, _level, _user, up1Amt);
+            if (r1 != address(0)) {
+                safeTransfer(usdtToken, r1, up1Amt);
+            } else {
+                ownerAmt += up1Amt;
+            }
+        }
+
+        address up2Start = up1Start != address(0) ? users[up1Start].upline : address(0);
+        address r2 = findEligibleUplineFrom(up2Start, _program, _level, _user, up2Amt);
+        if (r2 != address(0)) {
+            safeTransfer(usdtToken, r2, up2Amt);
+        } else {
+            ownerAmt += up2Amt;
+        }
+
+        address up3Start = up2Start != address(0) ? users[up2Start].upline : address(0);
+        address r3 = findEligibleUplineFrom(up3Start, _program, _level, _user, up3Amt);
+        if (r3 != address(0)) {
+            safeTransfer(usdtToken, r3, up3Amt);
+        } else {
+            ownerAmt += up3Amt;
+        }
+
+        distributeOwnerUsdt(ownerAmt);
+
+        emit Distribution(_user, tradingAmt, ownerAmt, up1Amt, up2Amt, up3Amt);
+    }
+
+    function distributeTradingProfit(address _user, uint256 _profitAmount) external nonReentrant {
+        require(msg.sender == tradingVault || msg.sender == rootOwner, "Unauthorized");
+        require(users[_user].isRegistered, "User not registered");
+        require(_profitAmount > 0, "Zero profit");
+
+        safeTransferFrom(usdtToken, msg.sender, address(this), _profitAmount);
+
+        uint256 userAmt = (_profitAmount * 80) / 100;
+        uint256 ownerAmt = (_profitAmount * 5) / 100;
+        uint256 uplineAmt = (_profitAmount * 5) / 100;
+        uint256 airdropAmt = (_profitAmount * 5) / 100;
+        uint256 charityAmt = (_profitAmount * 5) / 100;
+
+        safeTransfer(usdtToken, _user, userAmt);
+
+        address up1 = users[_user].upline;
+        if (up1 != address(0)) {
+            safeTransfer(usdtToken, up1, uplineAmt);
+        } else {
+            ownerAmt += uplineAmt;
+        }
+
+        distributeOwnerUsdt(ownerAmt);
+        safeTransfer(usdtToken, airdropWallet, airdropAmt);
+        safeTransfer(usdtToken, charityWallet, charityAmt);
+
+        emit ProfitDistributed(_user, userAmt, uplineAmt, ownerAmt, airdropAmt, charityAmt);
+    }
+
+    function distributeTradingSplit(address _user, uint256 _grossUserProfit, uint256 _globalDivSlice, uint256 _teamProfitAmount) external nonReentrant {
+        require(msg.sender == tradingVault || msg.sender == rootOwner, "Unauthorized");
+        require(users[_user].isRegistered, "User not registered");
+        require(_grossUserProfit > 0 || _teamProfitAmount > 0, "Zero profit");
+
+        uint256 userAmt = (_grossUserProfit * 80) / 100;
+        uint256 ownerAmt = (_grossUserProfit * 5) / 100;
+        uint256 airdropAmt = (_grossUserProfit * 5) / 100;
+        uint256 charityAmt = (_grossUserProfit * 5) / 100;
+        uint256 maxGlobal = (_grossUserProfit * 5) / 100;
+        uint256 actualGlobal = _globalDivSlice <= maxGlobal ? _globalDivSlice : maxGlobal;
+
+        uint256 totalPull = userAmt + ownerAmt + airdropAmt + charityAmt + actualGlobal + _teamProfitAmount;
+        require(totalPull > 0, "Nothing to distribute");
+        safeTransferFrom(usdtToken, msg.sender, address(this), totalPull);
+
+        uint256 directUserPayout = userAmt + _teamProfitAmount;
+        if (directUserPayout > 0) {
+            safeTransfer(usdtToken, _user, directUserPayout);
+        }
+
+        if (actualGlobal > 0) {
+            if (totalC8ActiveShares > 0) {
+                globalDividendPool += actualGlobal;
+                accDividendPerC8Share += (actualGlobal * 1e18) / totalC8ActiveShares;
+                emit GlobalPoolDeposited(_user, 1, 5, actualGlobal);
+            } else {
+                ownerAmt += actualGlobal;
+            }
+        }
+
+        if (ownerAmt > 0) {
+            distributeOwnerUsdt(ownerAmt);
+        }
+        if (airdropAmt > 0) {
+            safeTransfer(usdtToken, airdropWallet, airdropAmt);
+        }
+        if (charityAmt > 0) {
+            safeTransfer(usdtToken, charityWallet, charityAmt);
+        }
+
+        emit ProfitDistributed(_user, userAmt, _teamProfitAmount, ownerAmt, airdropAmt, charityAmt);
+    }
+
+    function getMatrixState(address _user, uint8 _program, uint8 _level) external view returns (address currentReferrer, address[] memory referrals, uint256 reinvestCount, bool blocked) {
+        Matrix storage m = users[_user].matrices[_program][_level];
+        return (m.currentReferrer, m.referrals, m.reinvestCount, m.blocked);
+    }
+
+    function isUserLevelActive(address _user, uint8 _program, uint8 _level) external view returns (bool) {
+        return users[_user].activeLevels[_program][_level];
+    }
+
+    function isGlobalDividendEligible(address _user) public view returns (bool) {
+        return users[_user].activeLevels[1][3];
+    }
+
+    function getClaimableGlobalDividend(address _user) public view returns (uint256) {
+        if (!users[_user].activeLevels[1][3]) {
+            return 0;
+        }
+        uint256 shares = userC8Shares[_user];
+        uint256 pending = userC8Pending[_user];
+        if (shares > 0) {
+            uint256 accumulated = (shares * accDividendPerC8Share) / 1e18;
+            if (accumulated > userC8RewardDebt[_user]) {
+                pending += (accumulated - userC8RewardDebt[_user]);
+            }
+        }
+        return pending;
+    }
+
+    function _claimGlobalDivInternal(address _user) internal returns (uint256) {
+        require(users[_user].activeLevels[1][3], "V1 4 slots required");
+        uint256 amount = getClaimableGlobalDividend(_user);
+        require(amount > 0, "No dividend");
+        require(globalDividendPool >= amount, "Pool low");
+        userC8Pending[_user] = 0;
+        userC8RewardDebt[_user] = (userC8Shares[_user] * accDividendPerC8Share) / 1e18;
+        globalDividendPool -= amount;
+        safeTransfer(usdtToken, _user, amount);
+        emit GlobalDividendClaimed(_user, amount);
+        return amount;
+    }
+
+    function claimGlobalDividend() external nonReentrant {
+        _claimGlobalDivInternal(msg.sender);
+    }
+
+   function claimGlobalDividendFor(address _user) external nonReentrant returns (uint256) {
+        require(msg.sender == tradingVault, "Unauthorized");
+        return _claimGlobalDivInternal(_user);
+    }
+
+    function setVaults(address _ownerWallet, address _tradingVault, address _airdropWallet, address _charityWallet, address _feeWallet) external {
+        require(msg.sender == rootOwner || (initialDeployer != address(0) && msg.sender == initialDeployer), "Only owner");
+        require(_ownerWallet != address(0) && _tradingVault != address(0) && _airdropWallet != address(0) && _charityWallet != address(0) && _feeWallet != address(0), "Zero address");
+        rootOwner = _ownerWallet;
+        tradingVault = _tradingVault;
+        airdropWallet = _airdropWallet;
+        charityWallet = _charityWallet;
+        feeWallet = _feeWallet;
+        initialDeployer = address(0);
+    }
+}
+
+interface IShineCore {
+    function distributeTradingProfit(address _user, uint256 _profitAmount) external;
+    function distributeTradingSplit(address _user, uint256 _grossUserProfit, uint256 _globalDivSlice, uint256 _teamProfitAmount) external;
+    function getClaimableGlobalDividend(address _user) external view returns (uint256);
+    function claimGlobalDividendFor(address _user) external returns (uint256);
+}
+
+interface IPancakeRouter02 {
+    function swapExactTokensForTokens(
+        uint amountIn,
+        uint amountOutMin,
+        address[] calldata path,
+        address to,
+        uint deadline
+    ) external returns (uint[] memory amounts);
+}
+
+contract ShineVault {
+    IERC20 public usdtToken;
+    address public coreContract;
+    address public botExecutor;
+    address public profitSigner;
+    address public rootOwner;
+    address public feeWallet;
+    uint256 private locked = 1;
+    mapping(address => uint256) public claimedTradingProfit;
+    mapping(address => uint256) public claimedTeamProfit;
+    mapping(address => uint256) public depositedGlobalDivFromUser;
+    mapping(address => bool) public approvedRouters;
+
+    event FundsReceived(address indexed sender, uint256 amount);
+    event ProfitHarvested(address indexed user, uint256 profitAmount);
+    event TradingProfitClaimed(address indexed user, uint256 amount, uint256 totalClaimed);
+    event AllRewardsClaimed(address indexed user, uint256 tradingClaimed, uint256 teamClaimed, uint256 globalDivClaimed);
+    event VaultSwapExecuted(address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut, uint256 ownerFee);
+
+    modifier onlyAuthorized() {
+        require(msg.sender == botExecutor || msg.sender == rootOwner, "Unauthorized");
+        _;
+    }
+
+    modifier nonReentrant() {
+        require(locked == 1, "Reentrancy");
+        locked = 2;
+        _;
+        locked = 1;
+    }
+
+    constructor(address _usdtToken, address _coreContract, address _botExecutor) {
+        usdtToken = IERC20(_usdtToken);
+        coreContract = _coreContract;
+        botExecutor = _botExecutor;
+        profitSigner = _botExecutor;
+        rootOwner = msg.sender;
+        feeWallet = 0x1BCb5a7D8a987eADBe7fE63b4746E51Bb5B01138;
+        if (block.chainid == 56) {
+            approvedRouters[0x10ED43C718714eb63d5aA57B78B54704E256024E] = true;
+        } else if (block.chainid == 97) {
+            approvedRouters[0xD99D1c33F9fC3444f8101754aBC46c52416550D1] = true;
+        }
+    }
+
+    function executeVaultSwap(
+        address _router,
+        address _tokenIn,
+        address _tokenOut,
+        uint256 _amountIn,
+        uint256 _amountOutMin,
+        uint256 _ownerFeeAmount,
+        uint256 _deadline
+    ) external onlyAuthorized nonReentrant {
+        require(approvedRouters[_router], "Router not approved");
+        require(_tokenIn != address(0) && _tokenOut != address(0) && _tokenIn != _tokenOut, "Invalid tokens");
+        require(_amountIn > 0, "Zero amount");
+        require(block.timestamp <= _deadline, "Expired");
+        require(_ownerFeeAmount <= (_amountIn * 5) / 100, "Fee too high");
+        require(IERC20(_tokenIn).balanceOf(address(this)) >= (_amountIn + _ownerFeeAmount), "Insufficient vault balance");
+
+        if (_ownerFeeAmount > 0 && feeWallet != address(0)) {
+            (bool okFee, bytes memory dFee) = _tokenIn.call(abi.encodeWithSelector(IERC20.transfer.selector, feeWallet, _ownerFeeAmount));
+            require(okFee && (dFee.length == 0 || abi.decode(dFee, (bool))), "Fee TF");
+        }
+
+        (bool okReset, bytes memory dReset) = _tokenIn.call(abi.encodeWithSelector(IERC20.approve.selector, _router, 0));
+        require(okReset && (dReset.length == 0 || abi.decode(dReset, (bool))), "AP0");
+        (bool okApp, bytes memory dApp) = _tokenIn.call(abi.encodeWithSelector(IERC20.approve.selector, _router, _amountIn));
+        require(okApp && (dApp.length == 0 || abi.decode(dApp, (bool))), "AP");
+
+        address[] memory path = new address[](2);
+        path[0] = _tokenIn;
+        path[1] = _tokenOut;
+
+        uint256[] memory amounts = IPancakeRouter02(_router).swapExactTokensForTokens(
+            _amountIn,
+            _amountOutMin,
+            path,
+            address(this),
+            _deadline
+        );
+
+        (bool okZero, bytes memory dZero) = _tokenIn.call(abi.encodeWithSelector(IERC20.approve.selector, _router, 0));
+        require(okZero && (dZero.length == 0 || abi.decode(dZero, (bool))), "APZ");
+
+        emit VaultSwapExecuted(_tokenIn, _tokenOut, _amountIn, amounts[amounts.length - 1], _ownerFeeAmount);
+    }
+
+    function withdrawTradingFunds(uint256 _amount) external onlyAuthorized nonReentrant {
+        require(usdtToken.balanceOf(address(this)) >= _amount, "Insufficient vault balance");
+        (bool success, bytes memory data) = address(usdtToken).call(abi.encodeWithSelector(usdtToken.transfer.selector, botExecutor, _amount));
+        require(success && (data.length == 0 || abi.decode(data, (bool))), "TF");
+        emit FundsReceived(botExecutor, _amount);
+    }
+
+    function harvestProfit(address _user, uint256 _profitAmount) external onlyAuthorized nonReentrant {
+        require(usdtToken.balanceOf(address(this)) >= _profitAmount, "Insufficient vault balance");
+        (bool ok, bytes memory d) = address(usdtToken).call(abi.encodeWithSelector(usdtToken.approve.selector, coreContract, _profitAmount));
+        require(ok && (d.length == 0 || abi.decode(d, (bool))), "AP");
+        IShineCore(coreContract).distributeTradingProfit(_user, _profitAmount);
+        emit ProfitHarvested(_user, _profitAmount);
+    }
+
+    function getClaimableTradingProfit(address _user, uint256 _totalEarned) external view returns (uint256) {
+        if (_totalEarned <= claimedTradingProfit[_user]) {
+            return 0;
+        }
+        return _totalEarned - claimedTradingProfit[_user];
+    }
+
+    function claimTradingProfit(uint256 _totalEarned, uint256 _deadline, bytes calldata _signature) external nonReentrant {
+        require(block.timestamp <= _deadline, "Expired");
+        require(_totalEarned > claimedTradingProfit[msg.sender], "Nothing to claim");
+        bytes32 rawHash = keccak256(abi.encodePacked(address(this), block.chainid, msg.sender, _totalEarned, _deadline));
+        bytes32 ethSignedHash = keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", rawHash));
+        address recovered = recoverSigner(ethSignedHash, _signature);
+        require(recovered != address(0) && recovered == profitSigner, "Invalid signature");
+
+        uint256 claimable = _totalEarned - claimedTradingProfit[msg.sender];
+        require(usdtToken.balanceOf(address(this)) >= claimable, "Insufficient vault balance");
+
+        claimedTradingProfit[msg.sender] = _totalEarned;
+        (bool ok, bytes memory d) = address(usdtToken).call(abi.encodeWithSelector(usdtToken.approve.selector, coreContract, claimable));
+        require(ok && (d.length == 0 || abi.decode(d, (bool))), "AP");
+        IShineCore(coreContract).distributeTradingProfit(msg.sender, claimable);
+        emit TradingProfitClaimed(msg.sender, claimable, _totalEarned);
+    }
+
+    function claimAllRewards(uint256 _totalUserEarned, uint256 _totalTeamEarned, uint256 _totalGlobalDivCumulative, uint256 _deadline, bytes calldata _signature) external nonReentrant {
+        require(block.timestamp <= _deadline, "Expired");
+
+        uint256 userGrossClaimable = _totalUserEarned > claimedTradingProfit[msg.sender] ? _totalUserEarned - claimedTradingProfit[msg.sender] : 0;
+        uint256 teamClaimable = _totalTeamEarned > claimedTeamProfit[msg.sender] ? _totalTeamEarned - claimedTeamProfit[msg.sender] : 0;
+        uint256 globalSlice = _totalGlobalDivCumulative > depositedGlobalDivFromUser[msg.sender] ? _totalGlobalDivCumulative - depositedGlobalDivFromUser[msg.sender] : 0;
+
+        if (userGrossClaimable > 0 || teamClaimable > 0 || globalSlice > 0) {
+            bytes32 rawHash = keccak256(abi.encodePacked(address(this), block.chainid, msg.sender, _totalUserEarned, _totalTeamEarned, _totalGlobalDivCumulative, _deadline));
+            bytes32 ethSignedHash = keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", rawHash));
+            address recovered = recoverSigner(ethSignedHash, _signature);
+            require(recovered != address(0) && recovered == profitSigner, "Invalid signature");
+        }
+
+        uint256 globalDivClaimed = 0;
+        uint256 pendingGlobal = IShineCore(coreContract).getClaimableGlobalDividend(msg.sender);
+
+        require(userGrossClaimable > 0 || teamClaimable > 0 || pendingGlobal > 0, "Nothing to claim");
+
+        if (userGrossClaimable > 0 || teamClaimable > 0) {
+            if (userGrossClaimable > 0) {
+                claimedTradingProfit[msg.sender] = _totalUserEarned;
+            }
+            if (teamClaimable > 0) {
+                claimedTeamProfit[msg.sender] = _totalTeamEarned;
+            }
+            uint256 uAmt = (userGrossClaimable * 80) / 100;
+            uint256 oAmt = (userGrossClaimable * 5) / 100;
+            uint256 aAmt = (userGrossClaimable * 5) / 100;
+            uint256 cAmt = (userGrossClaimable * 5) / 100;
+            uint256 maxGlobal = (userGrossClaimable * 5) / 100;
+            uint256 actualGlobal = globalSlice <= maxGlobal ? globalSlice : maxGlobal;
+            if (actualGlobal > 0) {
+                depositedGlobalDivFromUser[msg.sender] += actualGlobal;
+            }
+            uint256 totalPull = uAmt + oAmt + aAmt + cAmt + actualGlobal + teamClaimable;
+
+            if (totalPull > 0) {
+                require(usdtToken.balanceOf(address(this)) >= totalPull, "Insufficient vault balance");
+                (bool ok, bytes memory d) = address(usdtToken).call(abi.encodeWithSelector(usdtToken.approve.selector, coreContract, totalPull));
+                require(ok && (d.length == 0 || abi.decode(d, (bool))), "AP");
+                IShineCore(coreContract).distributeTradingSplit(msg.sender, userGrossClaimable, actualGlobal, teamClaimable);
+            }
+        }
+
+        if (IShineCore(coreContract).getClaimableGlobalDividend(msg.sender) > 0) {
+            try IShineCore(coreContract).claimGlobalDividendFor(msg.sender) returns (uint256 claimed) {
+                globalDivClaimed = claimed;
+            } catch {}
+        }
+
+        emit AllRewardsClaimed(msg.sender, userGrossClaimable, teamClaimable, globalDivClaimed);
+    }
+
+    function recoverSigner(bytes32 _ethSignedHash, bytes memory _sig) internal pure returns (address) {
+        if (_sig.length != 65) {
+            return address(0);
+        }
+        bytes32 r;
+        bytes32 s;
+        uint8 v;
+        assembly {
+            r := mload(add(_sig, 32))
+            s := mload(add(_sig, 64))
+            v := byte(0, mload(add(_sig, 96)))
+        }
+        if (uint256(s) > 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E735E5A99F024CE59F427339447) {
+            return address(0);
+        }
+        if (v < 27) {
+            v += 27;
+        }
+        if (v != 27 && v != 28) {
+            return address(0);
+        }
+        return ecrecover(_ethSignedHash, v, r, s);
+    }
+
+    function setBotExecutor(address _newExecutor) external {
+        require(msg.sender == rootOwner, "Only owner");
+        require(_newExecutor != address(0), "Zero address");
+        botExecutor = _newExecutor;
+    }
+
+    function setProfitSigner(address _newSigner) external {
+        require(msg.sender == rootOwner, "Only owner");
+        require(_newSigner != address(0), "Zero address");
+        profitSigner = _newSigner;
+    }
+
+    function setCoreContract(address _newCore) external {
+        require(msg.sender == rootOwner, "Only owner");
+        require(_newCore != address(0), "Zero address");
+        coreContract = _newCore;
+    }
+
+    function setFeeWallet(address _newFeeWallet) external {
+        require(msg.sender == rootOwner, "Only owner");
+        require(_newFeeWallet != address(0), "Zero address");
+        feeWallet = _newFeeWallet;
+    }
+
+    function setApprovedRouter(address _router, bool _approved) external {
+        require(msg.sender == rootOwner, "Only owner");
+        require(_router != address(0), "Zero address");
+        approvedRouters[_router] = _approved;
+    }
+}
