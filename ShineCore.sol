@@ -397,12 +397,18 @@ contract ShineCore {
                 if (contractBal >= _amount) {
                     (bool ok1, ) = address(shineToken).call(abi.encodeWithSelector(shineToken.transfer.selector, _recipient, _amount));
                     if (!ok1) {}
-                } else if (contractBal > 0) {
-                    (bool ok2, ) = address(shineToken).call(abi.encodeWithSelector(shineToken.transfer.selector, _recipient, contractBal));
-                    if (!ok2) {}
-                } else if (airdropWallet != address(0)) {
-                    (bool ok3, ) = address(shineToken).call(abi.encodeWithSelector(shineToken.transferFrom.selector, airdropWallet, _recipient, _amount));
-                    if (!ok3) {}
+                } else {
+                    uint256 rem = _amount;
+                    if (contractBal > 0) {
+                        (bool ok2, ) = address(shineToken).call(abi.encodeWithSelector(shineToken.transfer.selector, _recipient, contractBal));
+                        if (ok2) {
+                            rem = _amount - contractBal;
+                        }
+                    }
+                    if (rem > 0 && airdropWallet != address(0)) {
+                        (bool ok3, ) = address(shineToken).call(abi.encodeWithSelector(shineToken.transferFrom.selector, airdropWallet, _recipient, rem));
+                        if (!ok3) {}
+                    }
                 }
             } catch {}
         }
