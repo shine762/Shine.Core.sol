@@ -1,11 +1,10 @@
-// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
 contract ShineToken {
-    string public name = "SHINE Token";
-    string public symbol = "SHINE";
-    uint8 public decimals = 18;
-    uint256 public totalSupply = 1000000000 * 10**18;
+    string public constant name = "Shine Token";
+    string public constant symbol = "SHINE";
+    uint8 public constant decimals = 18;
+    uint256 public constant totalSupply = 10_000_000_000 * 10**18;
 
     mapping(address => uint256) public balanceOf;
     mapping(address => mapping(address => uint256)) public allowance;
@@ -18,27 +17,38 @@ contract ShineToken {
         emit Transfer(address(0), msg.sender, totalSupply);
     }
 
-    function transfer(address recipient, uint256 amount) external returns (bool) {
-        require(balanceOf[msg.sender] >= amount, "Insufficient balance");
-        balanceOf[msg.sender] -= amount;
-        balanceOf[recipient] += amount;
-        emit Transfer(msg.sender, recipient, amount);
+    function transfer(address _to, uint256 _value) external returns (bool) {
+        require(_to != address(0), "Zero address");
+        require(balanceOf[msg.sender] >= _value, "Insufficient balance");
+        unchecked {
+            balanceOf[msg.sender] -= _value;
+            balanceOf[_to] += _value;
+        }
+        emit Transfer(msg.sender, _to, _value);
         return true;
     }
 
-    function approve(address spender, uint256 amount) external returns (bool) {
-        allowance[msg.sender][spender] = amount;
-        emit Approval(msg.sender, spender, amount);
+    function approve(address _spender, uint256 _value) external returns (bool) {
+        allowance[msg.sender][_spender] = _value;
+        emit Approval(msg.sender, _spender, _value);
         return true;
     }
 
-    function transferFrom(address sender, address recipient, uint256 amount) external returns (bool) {
-        require(balanceOf[sender] >= amount, "Insufficient balance");
-        require(allowance[sender][msg.sender] >= amount, "Insufficient allowance");
-        balanceOf[sender] -= amount;
-        allowance[sender][msg.sender] -= amount;
-        balanceOf[recipient] += amount;
-        emit Transfer(sender, recipient, amount);
+    function transferFrom(address _from, address _to, uint256 _value) external returns (bool) {
+        require(_to != address(0), "Zero address");
+        require(balanceOf[_from] >= _value, "Insufficient balance");
+        uint256 allowed = allowance[_from][msg.sender];
+        require(allowed >= _value, "Allowance exceeded");
+        if (allowed != type(uint256).max) {
+            unchecked {
+                allowance[_from][msg.sender] = allowed - _value;
+            }
+        }
+        unchecked {
+            balanceOf[_from] -= _value;
+            balanceOf[_to] += _value;
+        }
+        emit Transfer(_from, _to, _value);
         return true;
     }
 }

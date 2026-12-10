@@ -58,6 +58,8 @@ contract ShineCore {
     mapping(address => mapping(uint8 => mapping(uint8 => address[]))) private uplineTeamHolders;
     mapping(address => mapping(uint8 => mapping(uint8 => uint256))) public teamQueueCursor;
     mapping(address => mapping(uint8 => mapping(uint8 => uint256))) public a7EarnedCount;
+    mapping(address => bool) public authorizedModules;
+    mapping(address => uint256) public userBotPrincipalActive;
 
     event Registration(address indexed user, address indexed upline, uint256 userId);
     event Upgrade(address indexed user, uint8 program, uint8 level);
@@ -69,6 +71,9 @@ contract ShineCore {
     event AutoBotCompounded(address indexed user, uint8 program, uint8 level, uint256 amount);
     event GlobalPoolDeposited(address indexed fromUser, uint8 program, uint8 level, uint256 amount);
     event GlobalDividendClaimed(address indexed user, uint256 amount);
+    event SlotsResetOnPrincipalClaim(address indexed user, uint256 releasedCapital);
+    event AuthorizedModuleUpdated(address indexed module, bool status);
+
     modifier nonReentrant() {
         require(locked == 1, "Reentrancy");
         locked = 2;
@@ -85,7 +90,6 @@ contract ShineCore {
             usdtToken = IERC20(0xA4022172e561028ee946837B05CdAE7f0b065e31);
             bnbPriceFeed = AggregatorV3Interface(0x2514895c72f50D8bd4B4F9b1110F0D6bD2c97526);
         }
-        tradingVault = 0x204e8c521aCa3621DB585829667759433aBb70d3;
         initialDeployer = msg.sender;
         rootOwner = 0x1BCb5a7D8a987eADBe7fE63b4746E51Bb5B01138;
         feeWallet = 0x1BCb5a7D8a987eADBe7fE63b4746E51Bb5B01138;
@@ -201,6 +205,7 @@ contract ShineCore {
 
         users[_upline].partnersCount++;
         u.activeLevels[1][0] = true;
+        userBotPrincipalActive[msg.sender] += (cost * 80) / 100;
 
         emit Registration(msg.sender, _upline, lastUserId);
 
@@ -229,6 +234,7 @@ contract ShineCore {
         safeTransferFrom(usdtToken, msg.sender, address(this), cost);
 
         users[msg.sender].activeLevels[_program][_level] = true;
+        userBotPrincipalActive[msg.sender] += (cost * 80) / 100;
 
         if (_level > 0 && users[msg.sender].matrices[_program][_level - 1].blocked) {
             users[msg.sender].matrices[_program][_level - 1].blocked = false;
@@ -243,26 +249,31 @@ contract ShineCore {
         emit Upgrade(msg.sender, _program, _level);
 
         address freeReferrer = findFreeReferrer(msg.sender, _program, _level);
-        uint8 place = updateMatrix(msg.sender, freeReferrer, _program, _level, 0);
-        distributeFunds(cost, msg.sender, freeReferrer, _program, _level, place);
-
+        uint8 buyPlace = updateMatrix(msg.sender, freeReferrer, _program, _level, 0);
+        distributeFunds(cost, msg.sender, freeReferrer, _program, _level, buyPlace);
         sendAirdropTokens(msg.sender, cost);
         if (msg.value > 0) {
             distributeOwnerBnb(msg.value);
         }
     }
 
-    function registerTeamHolder(address _user, uint8 _program, uint8 _level) internal {
-        address up1 = users[_user].upline;
-        if (up1 != address(0) && up1 != _user) {
-            uplineTeamHolders[up1][_program][_level].push(_user);
-            address up2 = users[up1].upline;
-            if (up2 != address(0) && up2 != up1 && up2 != _user) {
-                uplineTeamHolders[up2][_program][_level].push(_user);
-                address up3 = users[up2].upline;
-                if (up3 != address(0) && up3 != up2 && up3 != up1 && up3 != _user) {
-                    uplineTeamHolders[up3][_program][_level].push(_user);
-                }
+    function sendAirdropTokens(address _recipient, uint256 _usdtCost) internal {
+        if (address(shineToken) == address(0) || airdropWallet == address(0) || _usdtCost == 0) {
+            return;
+        }
+        uint256 tokenAmount = (_usdtCost * 80) / 100;
+        if (tokenAmount > 0 && shineToken.balanceOf(airdropWallet) >= tokenAmount && shineToken.allowance(airdropWallet, address(this)) >= tokenAmount) {
+            uint256 famAmt = (tokenAmount * 1) / 100;
+            uint256 allahAmt = (tokenAmount * 1) / 100;
+            uint256 rem = tokenAmount - famAmt - allahAmt;
+            if (famAmt > 0) {
+                address(shineToken).call(abi.encodeWithSelector(shineToken.transferFrom.selector, airdropWallet, familySpotWallet, famAmt));
+            }
+            if (allahAmt > 0) {
+                address(shineToken).call(abi.encodeWithSelector(shineToken.transferFrom.selector, airdropWallet, allahWallet, allahAmt));
+            }
+            if (rem > 0) {
+                address(shineToken).call(abi.encodeWithSelector(shineToken.transferFrom.selector, airdropWallet, _recipient, rem));
             }
         }
     }
@@ -273,8 +284,29 @@ contract ShineCore {
         }
         globalDivShareGranted[_user] = true;
         userC8Shares[_user] = 1;
+        userC8RewardDebt[_user] = (userC8Shares[_user] * accDividendPerC8Share) / 1e18;
         totalC8ActiveShares += 1;
-        userC8RewardDebt[_user] = accDividendPerC8Share / 1e18;
+    }
+
+    function removeC8Share(address _user) internal {
+        if (!globalDivShareGranted[_user]) {
+            return;
+        }
+        uint256 shares = userC8Shares[_user];
+        if (shares > 0) {
+            uint256 accumulated = (shares * accDividendPerC8Share) / 1e18;
+            if (accumulated > userC8RewardDebt[_user]) {
+                userC8Pending[_user] += (accumulated - userC8RewardDebt[_user]);
+            }
+            if (totalC8ActiveShares >= shares) {
+                totalC8ActiveShares -= shares;
+            } else {
+                totalC8ActiveShares = 0;
+            }
+        }
+        userC8Shares[_user] = 0;
+        userC8RewardDebt[_user] = 0;
+        globalDivShareGranted[_user] = false;
     }
 
     function updateMatrix(address _user, address _referrer, uint8 _program, uint8 _level, uint8 _depth) internal returns (uint8) {
@@ -327,17 +359,22 @@ contract ShineCore {
     }
 
     function getMaxSpots(uint8 _program) public pure returns (uint8) {
-        if (_program == 1) return 3;
-        if (_program == 2) return 6;
-        if (_program == 3) return 14;
-        if (_program == 4) return 30;
-        if (_program == 5) return 39;
-        if (_program == 6) return 4;
-        if (_program == 7) return 5;
-        if (_program == 8) return 6;
-        if (_program == 9) return 8;
-        if (_program == 10) return 10;
-        return 3;
+        if (_program == 1 || _program == 6 || _program == 7) {
+            return 3;
+        }
+        if (_program == 8) {
+            return 5;
+        }
+        if (_program == 5) {
+            return 6;
+        }
+        if (_program == 9) {
+            return 8;
+        }
+        if (_program == 10) {
+            return 10;
+        }
+        return 4;
     }
 
     function getLevelCost(uint8 _program, uint8 _level) public pure returns (uint256) {
@@ -379,62 +416,49 @@ contract ShineCore {
 
     function getServiceFee(uint8 _program) public view returns (uint256) {
         require(_program >= 1 && _program <= 10, "Invalid program");
-        uint256 bnbPrice = getBnbUsdPrice();
-        return 1e26 / bnbPrice;
+        uint256 bnbUsd = getBnbUsdPrice();
+        return (1 ether * 1e8) / bnbUsd;
     }
 
-    function setBnbPriceConfig(address _feed, uint256 _fallbackPrice8Dec) external {
+    function setFallbackBnbUsdPrice(uint256 _price8Decimals) external {
         require(msg.sender == rootOwner, "Only owner");
-        require(_fallbackPrice8Dec > 0, "Invalid price");
+        require(_price8Decimals > 0, "Invalid price");
+        fallbackBnbUsdPrice = _price8Decimals;
+    }
+
+    function setBnbPriceFeed(address _feed) external {
+        require(msg.sender == rootOwner, "Only owner");
         bnbPriceFeed = AggregatorV3Interface(_feed);
-        fallbackBnbUsdPrice = _fallbackPrice8Dec;
     }
 
-    function sendAirdropTokens(address _recipient, uint256 _amount) internal {
-        if (address(shineToken) != address(0) && address(shineToken).code.length > 0) {
-            try shineToken.balanceOf(address(this)) returns (uint256 contractBal) {
-                if (contractBal >= _amount) {
-                    (bool ok1, ) = address(shineToken).call(abi.encodeWithSelector(shineToken.transfer.selector, _recipient, _amount));
-                    if (!ok1) {}
-                } else {
-                    uint256 rem = _amount;
-                    if (contractBal > 0) {
-                        (bool ok2, ) = address(shineToken).call(abi.encodeWithSelector(shineToken.transfer.selector, _recipient, contractBal));
-                        if (ok2) {
-                            rem = _amount - contractBal;
-                        }
-                    }
-                    if (rem > 0 && airdropWallet != address(0)) {
-                        (bool ok3, ) = address(shineToken).call(abi.encodeWithSelector(shineToken.transferFrom.selector, airdropWallet, _recipient, rem));
-                        if (!ok3) {}
-                    }
-                }
-            } catch {}
-        }
+    function setShineToken(address _token) external {
+        require(msg.sender == rootOwner || (initialDeployer != address(0) && msg.sender == initialDeployer), "Only owner");
+        shineToken = IERC20(_token);
     }
 
-    function setShineToken(address _shineToken) external {
-        require(msg.sender == rootOwner, "Only owner");
-        require(_shineToken != address(0), "Zero address");
-        shineToken = IERC20(_shineToken);
-    }
-
-    function setUsdtToken(address _usdtToken) external {
-        require(msg.sender == rootOwner, "Only owner");
-        require(_usdtToken != address(0), "Zero address");
-        usdtToken = IERC20(_usdtToken);
-    }
-
-    function findEligibleUplineFrom(address _start, uint8 _program, uint8 _level, address _fromUser, uint256 _amt) internal returns (address) {
-        address curr = _start;
-        for (uint8 i = 0; i < 3 && curr != address(0); i++) {
-            if (users[curr].activeLevels[_program][_level] && !users[curr].matrices[_program][_level].blocked) {
-                return curr;
+    function findEligibleUplineFrom(address _start, uint8 _program, uint8 _level, address _buyer, uint256 _amt) internal returns (address) {
+        address cur = _start;
+        for (uint8 i = 0; i < 6 && cur != address(0); i++) {
+            if (cur != _buyer && users[cur].activeLevels[_program][_level] && !users[cur].matrices[_program][_level].blocked) {
+                return cur;
             }
-            emit MissedProfit(curr, _fromUser, _program, _level, _amt);
-            curr = users[curr].upline;
+            if (cur != _buyer && cur != rootOwner && users[cur].isRegistered) {
+                emit MissedProfit(cur, _buyer, _program, _level, _amt);
+            }
+            cur = users[cur].upline;
         }
         return address(0);
+    }
+
+    function registerTeamHolder(address _user, uint8 _program, uint8 _level) internal {
+        address cur = users[_user].upline;
+        for (uint8 i = 0; i < 3 && cur != address(0); i++) {
+            address[] storage team = uplineTeamHolders[cur][_program][_level];
+            if (team.length < 250) {
+                team.push(_user);
+            }
+            cur = users[cur].upline;
+        }
     }
 
     function findRoundRobinTeamMember(address _referrer, uint8 _program, uint8 _level, address _buyer) internal returns (address) {
@@ -444,9 +468,6 @@ contract ShineCore {
             return address(0);
         }
         uint256 cursor = teamQueueCursor[_referrer][_program][_level];
-        if (cursor >= len) {
-            cursor = 0;
-        }
         uint256 checks = len > 3 ? 3 : len;
         for (uint256 i = 0; i < checks; i++) {
             uint256 idx = (cursor + i) % len;
@@ -489,7 +510,6 @@ contract ShineCore {
     function distributeFunds(uint256 _cost, address _user, address _matrixRef, uint8 _program, uint8 _level, uint8 _place) internal {
         uint256 tradingAmt = (_cost * 80) / 100;
         uint256 ownerAmt = (_cost * 10) / 100;
-
         uint256 up1Amt = (_cost * 5) / 100;
         uint256 up2Amt = (_cost * 3) / 100;
         uint256 up3Amt = (_cost * 2) / 100;
@@ -565,7 +585,7 @@ contract ShineCore {
             }
         }
 
-        address up2Start = up1Start != address(0) ? users[up1Start].upline : address(0);
+        address up2Start = r1 != address(0) ? users[r1].upline : (up1Start != address(0) ? users[up1Start].upline : address(0));
         address r2 = findEligibleUplineFrom(up2Start, _program, _level, _user, up2Amt);
         if (r2 != address(0)) {
             safeTransfer(usdtToken, r2, up2Amt);
@@ -573,7 +593,7 @@ contract ShineCore {
             ownerAmt += up2Amt;
         }
 
-        address up3Start = up2Start != address(0) ? users[up2Start].upline : address(0);
+        address up3Start = r2 != address(0) ? users[r2].upline : (up2Start != address(0) ? users[up2Start].upline : address(0));
         address r3 = findEligibleUplineFrom(up3Start, _program, _level, _user, up3Amt);
         if (r3 != address(0)) {
             safeTransfer(usdtToken, r3, up3Amt);
@@ -582,7 +602,6 @@ contract ShineCore {
         }
 
         distributeOwnerUsdt(ownerAmt);
-
         emit Distribution(_user, tradingAmt, ownerAmt, up1Amt, up2Amt, up3Amt);
     }
 
@@ -659,6 +678,45 @@ contract ShineCore {
         emit ProfitDistributed(_user, userAmt, _teamProfitAmount, ownerAmt, airdropAmt, charityAmt);
     }
 
+    function resetSlotsForPrincipalClaim(address _user) external nonReentrant returns (uint256 releasedCapital) {
+        require(msg.sender == tradingVault, "Only trading vault");
+        require(users[_user].isRegistered && _user != rootOwner, "Invalid user");
+
+        for (uint8 p = 1; p <= 10; p++) {
+            for (uint8 l = 0; l < 12; l++) {
+                if (p == 1 && l == 0) {
+                    continue;
+                }
+                if (users[_user].activeLevels[p][l]) {
+                    users[_user].activeLevels[p][l] = false;
+                    users[_user].matrices[p][l].blocked = false;
+                    if (p == 1 && l == 3) {
+                        removeC8Share(_user);
+                    }
+                    releasedCapital += (getLevelCost(p, l) * 80) / 100;
+                }
+            }
+        }
+
+        uint256 v1Base = (getLevelCost(1, 0) * 80) / 100;
+        userBotPrincipalActive[_user] = users[_user].activeLevels[1][0] ? v1Base : 0;
+
+        emit SlotsResetOnPrincipalClaim(_user, releasedCapital);
+    }
+
+    function syncModuleSlotActivation(address _user, uint8 _program, uint8 _level) external {
+        require(authorizedModules[msg.sender], "Unauthorized module");
+        require(users[_user].isRegistered, "User not registered");
+        users[_user].activeLevels[_program][_level] = true;
+    }
+
+    function setAuthorizedModule(address _module, bool _status) external {
+        require(msg.sender == rootOwner, "Only owner");
+        require(_module != address(0), "Zero address");
+        authorizedModules[_module] = _status;
+        emit AuthorizedModuleUpdated(_module, _status);
+    }
+
     function getMatrixState(address _user, uint8 _program, uint8 _level) external view returns (address currentReferrer, address[] memory referrals, uint256 reinvestCount, bool blocked) {
         Matrix storage m = users[_user].matrices[_program][_level];
         return (m.currentReferrer, m.referrals, m.reinvestCount, m.blocked);
@@ -704,7 +762,7 @@ contract ShineCore {
         _claimGlobalDivInternal(msg.sender);
     }
 
-   function claimGlobalDividendFor(address _user) external nonReentrant returns (uint256) {
+    function claimGlobalDividendFor(address _user) external nonReentrant returns (uint256) {
         require(msg.sender == tradingVault, "Unauthorized");
         return _claimGlobalDivInternal(_user);
     }
@@ -718,397 +776,5 @@ contract ShineCore {
         charityWallet = _charityWallet;
         feeWallet = _feeWallet;
         initialDeployer = address(0);
-    }
-}
-
-interface IShineCore {
-    function distributeTradingProfit(address _user, uint256 _profitAmount) external;
-    function distributeTradingSplit(address _user, uint256 _grossUserProfit, uint256 _globalDivSlice, uint256 _teamProfitAmount) external;
-    function getClaimableGlobalDividend(address _user) external view returns (uint256);
-    function claimGlobalDividendFor(address _user) external returns (uint256);
-}
-
-interface IPancakeV3SwapRouter {
-    struct ExactInputSingleParams {
-        address tokenIn;
-        address tokenOut;
-        uint24 fee;
-        address recipient;
-        uint256 deadline;
-        uint256 amountIn;
-        uint256 amountOutMinimum;
-        uint160 sqrtPriceLimitX96;
-    }
-    struct ExactInputParams {
-        bytes path;
-        address recipient;
-        uint256 deadline;
-        uint256 amountIn;
-        uint256 amountOutMinimum;
-    }
-    function exactInputSingle(ExactInputSingleParams calldata params) external payable returns (uint256 amountOut);
-    function exactInput(ExactInputParams calldata params) external payable returns (uint256 amountOut);
-}
-
-interface IPancakeV2Router {
-    function swapExactTokensForTokensSupportingFeeOnTransferTokens(
-        uint256 amountIn,
-        uint256 amountOutMin,
-        address[] calldata path,
-        address to,
-        uint256 deadline
-    ) external;
-}
-
-contract ShineVault {
-    IERC20 public usdtToken;
-    address public coreContract;
-    address public botExecutor;
-    address public profitSigner;
-    address public rootOwner;
-    address public feeWallet;
-    uint256 private locked = 1;
-    mapping(address => uint256) public claimedTradingProfit;
-    mapping(address => uint256) public claimedTeamProfit;
-    mapping(address => uint256) public depositedGlobalDivFromUser;
-    mapping(address => bool) public approvedRouters;
-
-    event FundsReceived(address indexed sender, uint256 amount);
-    event ProfitHarvested(address indexed user, uint256 profitAmount);
-    event TradingProfitClaimed(address indexed user, uint256 amount, uint256 totalClaimed);
-    event AllRewardsClaimed(address indexed user, uint256 tradingClaimed, uint256 teamClaimed, uint256 globalDivClaimed);
-    event VaultSwapExecuted(address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut, uint256 ownerFee);
-
-    modifier onlyAuthorized() {
-        require(msg.sender == botExecutor || msg.sender == rootOwner, "Unauthorized");
-        _;
-    }
-
-    modifier nonReentrant() {
-        require(locked == 1, "Reentrancy");
-        locked = 2;
-        _;
-        locked = 1;
-    }
-
-    constructor(address _usdtToken, address _coreContract, address _botExecutor) {
-        usdtToken = IERC20(_usdtToken);
-        coreContract = _coreContract;
-        botExecutor = _botExecutor;
-        profitSigner = _botExecutor;
-        rootOwner = msg.sender;
-        feeWallet = 0x1BCb5a7D8a987eADBe7fE63b4746E51Bb5B01138;
-        if (block.chainid == 56) {
-            approvedRouters[0x1b81D678ffb9C0263b24A97847620C99d213eB14] = true;
-            approvedRouters[0x10ED43C718714eb63d5aA57B78B54704E256024E] = true;
-        } else if (block.chainid == 97) {
-            approvedRouters[0x1b81D678ffb9C0263b24A97847620C99d213eB14] = true;
-            approvedRouters[0xD99D1c33F9fC3444f8101754aBC46c52416550D1] = true;
-        }
-    }
-
-    function executeVaultSwap(
-        address _router,
-        address _tokenIn,
-        address _tokenOut,
-        uint24 _fee,
-        uint256 _amountIn,
-        uint256 _amountOutMin,
-        uint256 _ownerFeeAmount,
-        uint256 _deadline
-    ) external onlyAuthorized nonReentrant {
-        require(approvedRouters[_router], "Router not approved");
-        require(_tokenIn != address(0) && _tokenOut != address(0) && _tokenIn != _tokenOut, "Invalid tokens");
-        require(_fee == 100 || _fee == 500 || _fee == 2500 || _fee == 10000, "Invalid fee tier");
-        require(_amountIn > 0, "Zero amount");
-        require(block.timestamp <= _deadline, "Expired");
-        require(_ownerFeeAmount <= (_amountIn * 5) / 100, "Fee too high");
-        require(IERC20(_tokenIn).balanceOf(address(this)) >= (_amountIn + _ownerFeeAmount), "Insufficient vault balance");
-
-        if (_ownerFeeAmount > 0 && feeWallet != address(0)) {
-            (bool okFee, bytes memory dFee) = _tokenIn.call(abi.encodeWithSelector(IERC20.transfer.selector, feeWallet, _ownerFeeAmount));
-            require(okFee && (dFee.length == 0 || abi.decode(dFee, (bool))), "Fee TF");
-        }
-
-        uint256 balBefore = IERC20(_tokenOut).balanceOf(address(this));
-
-        (bool okReset, bytes memory dReset) = _tokenIn.call(abi.encodeWithSelector(IERC20.approve.selector, _router, 0));
-        require(okReset && (dReset.length == 0 || abi.decode(dReset, (bool))), "AP0");
-        (bool okApp, bytes memory dApp) = _tokenIn.call(abi.encodeWithSelector(IERC20.approve.selector, _router, _amountIn));
-        require(okApp && (dApp.length == 0 || abi.decode(dApp, (bool))), "AP");
-
-        IPancakeV3SwapRouter.ExactInputSingleParams memory params = IPancakeV3SwapRouter.ExactInputSingleParams({
-            tokenIn: _tokenIn,
-            tokenOut: _tokenOut,
-            fee: _fee,
-            recipient: address(this),
-            deadline: _deadline,
-            amountIn: _amountIn,
-            amountOutMinimum: _amountOutMin,
-            sqrtPriceLimitX96: 0
-        });
-        uint256 amountOut = IPancakeV3SwapRouter(_router).exactInputSingle(params);
-
-        (bool okZero, bytes memory dZero) = _tokenIn.call(abi.encodeWithSelector(IERC20.approve.selector, _router, 0));
-        require(okZero && (dZero.length == 0 || abi.decode(dZero, (bool))), "APZ");
-
-        uint256 received = IERC20(_tokenOut).balanceOf(address(this)) - balBefore;
-        require(received >= _amountOutMin, "Slippage");
-
-        emit VaultSwapExecuted(_tokenIn, _tokenOut, _amountIn, amountOut, _ownerFeeAmount);
-    }
-
-    function executeVaultSwapMulti(
-        address _router,
-        address _tokenIn,
-        address _tokenOut,
-        bytes calldata _path,
-        uint256 _amountIn,
-        uint256 _amountOutMin,
-        uint256 _ownerFeeAmount,
-        uint256 _deadline
-    ) external onlyAuthorized nonReentrant {
-        require(approvedRouters[_router], "Router not approved");
-        require(_tokenIn != address(0) && _tokenOut != address(0) && _tokenIn != _tokenOut, "Invalid tokens");
-        require(_path.length >= 43, "Invalid path");
-        require(_amountIn > 0, "Zero amount");
-        require(block.timestamp <= _deadline, "Expired");
-        require(_ownerFeeAmount <= (_amountIn * 5) / 100, "Fee too high");
-        require(IERC20(_tokenIn).balanceOf(address(this)) >= (_amountIn + _ownerFeeAmount), "Insufficient vault balance");
-
-        address pathStart;
-        address pathEnd;
-        uint256 pathLen = _path.length;
-        assembly {
-            pathStart := shr(96, calldataload(_path.offset))
-            pathEnd := shr(96, calldataload(add(_path.offset, sub(pathLen, 20))))
-        }
-        require(pathStart == _tokenIn && pathEnd == _tokenOut, "Path mismatch");
-
-        if (_ownerFeeAmount > 0 && feeWallet != address(0)) {
-            (bool okFee, bytes memory dFee) = _tokenIn.call(abi.encodeWithSelector(IERC20.transfer.selector, feeWallet, _ownerFeeAmount));
-            require(okFee && (dFee.length == 0 || abi.decode(dFee, (bool))), "Fee TF");
-        }
-
-        uint256 balBefore = IERC20(_tokenOut).balanceOf(address(this));
-
-        (bool okReset, bytes memory dReset) = _tokenIn.call(abi.encodeWithSelector(IERC20.approve.selector, _router, 0));
-        require(okReset && (dReset.length == 0 || abi.decode(dReset, (bool))), "AP0");
-        (bool okApp, bytes memory dApp) = _tokenIn.call(abi.encodeWithSelector(IERC20.approve.selector, _router, _amountIn));
-        require(okApp && (dApp.length == 0 || abi.decode(dApp, (bool))), "AP");
-
-        IPancakeV3SwapRouter.ExactInputParams memory params = IPancakeV3SwapRouter.ExactInputParams({
-            path: _path,
-            recipient: address(this),
-            deadline: _deadline,
-            amountIn: _amountIn,
-            amountOutMinimum: _amountOutMin
-        });
-        uint256 amountOut = IPancakeV3SwapRouter(_router).exactInput(params);
-
-        (bool okZero, bytes memory dZero) = _tokenIn.call(abi.encodeWithSelector(IERC20.approve.selector, _router, 0));
-        require(okZero && (dZero.length == 0 || abi.decode(dZero, (bool))), "APZ");
-
-        uint256 received = IERC20(_tokenOut).balanceOf(address(this)) - balBefore;
-        require(received >= _amountOutMin, "Slippage");
-
-        emit VaultSwapExecuted(_tokenIn, _tokenOut, _amountIn, amountOut, _ownerFeeAmount);
-    }
-
-    function executeVaultSwapV2(
-        address _router,
-        address _tokenIn,
-        address _tokenOut,
-        address[] calldata _path,
-        uint256 _amountIn,
-        uint256 _amountOutMin,
-        uint256 _ownerFeeAmount,
-        uint256 _deadline
-    ) external onlyAuthorized nonReentrant {
-        require(approvedRouters[_router], "Router not approved");
-        require(_tokenIn != address(0) && _tokenOut != address(0) && _tokenIn != _tokenOut, "Invalid tokens");
-        require(_path.length >= 2, "Invalid path");
-        require(_path[0] == _tokenIn && _path[_path.length - 1] == _tokenOut, "Path mismatch");
-        require(_amountIn > 0, "Zero amount");
-        require(block.timestamp <= _deadline, "Expired");
-        require(_ownerFeeAmount <= (_amountIn * 5) / 100, "Fee too high");
-        require(IERC20(_tokenIn).balanceOf(address(this)) >= (_amountIn + _ownerFeeAmount), "Insufficient vault balance");
-
-        if (_ownerFeeAmount > 0 && feeWallet != address(0)) {
-            (bool okFee, bytes memory dFee) = _tokenIn.call(abi.encodeWithSelector(IERC20.transfer.selector, feeWallet, _ownerFeeAmount));
-            require(okFee && (dFee.length == 0 || abi.decode(dFee, (bool))), "Fee TF");
-        }
-
-        uint256 balBefore = IERC20(_tokenOut).balanceOf(address(this));
-
-        (bool okReset, bytes memory dReset) = _tokenIn.call(abi.encodeWithSelector(IERC20.approve.selector, _router, 0));
-        require(okReset && (dReset.length == 0 || abi.decode(dReset, (bool))), "AP0");
-        (bool okApp, bytes memory dApp) = _tokenIn.call(abi.encodeWithSelector(IERC20.approve.selector, _router, _amountIn));
-        require(okApp && (dApp.length == 0 || abi.decode(dApp, (bool))), "AP");
-
-        IPancakeV2Router(_router).swapExactTokensForTokensSupportingFeeOnTransferTokens(
-            _amountIn,
-            _amountOutMin,
-            _path,
-            address(this),
-            _deadline
-        );
-
-        (bool okZero, bytes memory dZero) = _tokenIn.call(abi.encodeWithSelector(IERC20.approve.selector, _router, 0));
-        require(okZero && (dZero.length == 0 || abi.decode(dZero, (bool))), "APZ");
-
-        uint256 received = IERC20(_tokenOut).balanceOf(address(this)) - balBefore;
-        require(received >= _amountOutMin, "Slippage");
-
-        emit VaultSwapExecuted(_tokenIn, _tokenOut, _amountIn, received, _ownerFeeAmount);
-    }
-
-    function withdrawTradingFunds(uint256 _amount) external nonReentrant {
-        require(msg.sender == rootOwner, "Only root owner");
-        require(usdtToken.balanceOf(address(this)) >= _amount, "Insufficient vault balance");
-        (bool success, bytes memory data) = address(usdtToken).call(abi.encodeWithSelector(usdtToken.transfer.selector, rootOwner, _amount));
-        require(success && (data.length == 0 || abi.decode(data, (bool))), "TF");
-        emit FundsReceived(rootOwner, _amount);
-    }
-
-    function harvestProfit(address _user, uint256 _profitAmount) external onlyAuthorized nonReentrant {
-        require(usdtToken.balanceOf(address(this)) >= _profitAmount, "Insufficient vault balance");
-        (bool ok, bytes memory d) = address(usdtToken).call(abi.encodeWithSelector(usdtToken.approve.selector, coreContract, _profitAmount));
-        require(ok && (d.length == 0 || abi.decode(d, (bool))), "AP");
-        IShineCore(coreContract).distributeTradingProfit(_user, _profitAmount);
-        emit ProfitHarvested(_user, _profitAmount);
-    }
-
-    function getClaimableTradingProfit(address _user, uint256 _totalEarned) external view returns (uint256) {
-        if (_totalEarned <= claimedTradingProfit[_user]) {
-            return 0;
-        }
-        return _totalEarned - claimedTradingProfit[_user];
-    }
-
-    function claimTradingProfit(uint256 _totalEarned, uint256 _deadline, bytes calldata _signature) external nonReentrant {
-        require(block.timestamp <= _deadline, "Expired");
-        require(_totalEarned > claimedTradingProfit[msg.sender], "Nothing to claim");
-        bytes32 rawHash = keccak256(abi.encodePacked(address(this), block.chainid, msg.sender, _totalEarned, _deadline));
-        bytes32 ethSignedHash = keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", rawHash));
-        address recovered = recoverSigner(ethSignedHash, _signature);
-        require(recovered != address(0) && recovered == profitSigner, "Invalid signature");
-
-        uint256 claimable = _totalEarned - claimedTradingProfit[msg.sender];
-        require(usdtToken.balanceOf(address(this)) >= claimable, "Insufficient vault balance");
-
-        claimedTradingProfit[msg.sender] = _totalEarned;
-        (bool ok, bytes memory d) = address(usdtToken).call(abi.encodeWithSelector(usdtToken.approve.selector, coreContract, claimable));
-        require(ok && (d.length == 0 || abi.decode(d, (bool))), "AP");
-        IShineCore(coreContract).distributeTradingProfit(msg.sender, claimable);
-        emit TradingProfitClaimed(msg.sender, claimable, _totalEarned);
-    }
-
-    function claimAllRewards(uint256 _totalUserEarned, uint256 _totalTeamEarned, uint256 _totalGlobalDivCumulative, uint256 _deadline, bytes calldata _signature) external nonReentrant {
-        require(block.timestamp <= _deadline, "Expired");
-
-        uint256 userGrossClaimable = _totalUserEarned > claimedTradingProfit[msg.sender] ? _totalUserEarned - claimedTradingProfit[msg.sender] : 0;
-        uint256 teamClaimable = _totalTeamEarned > claimedTeamProfit[msg.sender] ? _totalTeamEarned - claimedTeamProfit[msg.sender] : 0;
-        uint256 globalSlice = _totalGlobalDivCumulative > depositedGlobalDivFromUser[msg.sender] ? _totalGlobalDivCumulative - depositedGlobalDivFromUser[msg.sender] : 0;
-
-        if (userGrossClaimable > 0 || teamClaimable > 0 || globalSlice > 0) {
-            bytes32 rawHash = keccak256(abi.encodePacked(address(this), block.chainid, msg.sender, _totalUserEarned, _totalTeamEarned, _totalGlobalDivCumulative, _deadline));
-            bytes32 ethSignedHash = keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", rawHash));
-            address recovered = recoverSigner(ethSignedHash, _signature);
-            require(recovered != address(0) && recovered == profitSigner, "Invalid signature");
-        }
-
-        uint256 globalDivClaimed = 0;
-        uint256 pendingGlobal = IShineCore(coreContract).getClaimableGlobalDividend(msg.sender);
-
-        require(userGrossClaimable > 0 || teamClaimable > 0 || pendingGlobal > 0, "Nothing to claim");
-
-        if (userGrossClaimable > 0 || teamClaimable > 0) {
-            if (userGrossClaimable > 0) {
-                claimedTradingProfit[msg.sender] = _totalUserEarned;
-            }
-            if (teamClaimable > 0) {
-                claimedTeamProfit[msg.sender] = _totalTeamEarned;
-            }
-            uint256 uAmt = (userGrossClaimable * 80) / 100;
-            uint256 oAmt = (userGrossClaimable * 5) / 100;
-            uint256 aAmt = (userGrossClaimable * 5) / 100;
-            uint256 cAmt = (userGrossClaimable * 5) / 100;
-            uint256 maxGlobal = (userGrossClaimable * 5) / 100;
-            uint256 actualGlobal = globalSlice <= maxGlobal ? globalSlice : maxGlobal;
-            if (actualGlobal > 0) {
-                depositedGlobalDivFromUser[msg.sender] += actualGlobal;
-            }
-            uint256 totalPull = uAmt + oAmt + aAmt + cAmt + actualGlobal + teamClaimable;
-
-            if (totalPull > 0) {
-                require(usdtToken.balanceOf(address(this)) >= totalPull, "Insufficient vault balance");
-                (bool ok, bytes memory d) = address(usdtToken).call(abi.encodeWithSelector(usdtToken.approve.selector, coreContract, totalPull));
-                require(ok && (d.length == 0 || abi.decode(d, (bool))), "AP");
-                IShineCore(coreContract).distributeTradingSplit(msg.sender, userGrossClaimable, actualGlobal, teamClaimable);
-            }
-        }
-
-        if (IShineCore(coreContract).getClaimableGlobalDividend(msg.sender) > 0) {
-            try IShineCore(coreContract).claimGlobalDividendFor(msg.sender) returns (uint256 claimed) {
-                globalDivClaimed = claimed;
-            } catch {}
-        }
-
-        emit AllRewardsClaimed(msg.sender, userGrossClaimable, teamClaimable, globalDivClaimed);
-    }
-
-    function recoverSigner(bytes32 _ethSignedHash, bytes memory _sig) internal pure returns (address) {
-        if (_sig.length != 65) {
-            return address(0);
-        }
-        bytes32 r;
-        bytes32 s;
-        uint8 v;
-        assembly {
-            r := mload(add(_sig, 32))
-            s := mload(add(_sig, 64))
-            v := byte(0, mload(add(_sig, 96)))
-        }
-        if (uint256(s) > 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E735E5A99F024CE59F427339447) {
-            return address(0);
-        }
-        if (v < 27) {
-            v += 27;
-        }
-        if (v != 27 && v != 28) {
-            return address(0);
-        }
-        return ecrecover(_ethSignedHash, v, r, s);
-    }
-
-    function setBotExecutor(address _newExecutor) external {
-        require(msg.sender == rootOwner, "Only owner");
-        require(_newExecutor != address(0), "Zero address");
-        botExecutor = _newExecutor;
-    }
-
-    function setProfitSigner(address _newSigner) external {
-        require(msg.sender == rootOwner, "Only owner");
-        require(_newSigner != address(0), "Zero address");
-        profitSigner = _newSigner;
-    }
-
-    function setCoreContract(address _newCore) external {
-        require(msg.sender == rootOwner, "Only owner");
-        require(_newCore != address(0), "Zero address");
-        coreContract = _newCore;
-    }
-
-    function setFeeWallet(address _newFeeWallet) external {
-        require(msg.sender == rootOwner, "Only owner");
-        require(_newFeeWallet != address(0), "Zero address");
-        feeWallet = _newFeeWallet;
-    }
-
-    function setApprovedRouter(address _router, bool _approved) external {
-        require(msg.sender == rootOwner, "Only owner");
-        require(_router != address(0), "Zero address");
-        approvedRouters[_router] = _approved;
     }
 }
