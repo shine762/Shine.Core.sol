@@ -641,4 +641,11 @@ contract ShineVault {
         require(_token != address(0), "Zero address");
         whitelistedTokens[_token] = _status;
     }
+
+    function getManualBalancesBatch(address _user, address[] calldata _tokens) external view returns (uint256[] memory balances) {
+        balances = new uint256[](_tokens.length);
+        for (uint256 i = 0; i < _tokens.length; i++) {
+            balances[i] = userManualBalances[_user][_tokens[i]];
+        }
+    }
 }

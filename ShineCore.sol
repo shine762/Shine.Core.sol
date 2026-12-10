@@ -60,6 +60,10 @@ contract ShineCore {
     mapping(address => mapping(uint8 => mapping(uint8 => uint256))) public a7EarnedCount;
     mapping(address => bool) public authorizedModules;
     mapping(address => uint256) public userBotPrincipalActive;
+    mapping(uint8 => uint8) public programMaxLevels;
+    mapping(uint8 => uint8) public programMaxSpots;
+    mapping(uint8 => mapping(uint8 => uint256)) public customLevelCosts;
+    mapping(uint8 => bool) public programEnabled;
 
     event Registration(address indexed user, address indexed upline, uint256 userId);
     event Upgrade(address indexed user, uint8 program, uint8 level);
@@ -73,6 +77,7 @@ contract ShineCore {
     event GlobalDividendClaimed(address indexed user, uint256 amount);
     event SlotsResetOnPrincipalClaim(address indexed user, uint256 releasedCapital);
     event AuthorizedModuleUpdated(address indexed module, bool status);
+    event ProgramConfigured(uint8 indexed program, uint8 maxLevels, uint8 maxSpots);
 
     modifier nonReentrant() {
         require(locked == 1, "Reentrancy");
@@ -108,6 +113,8 @@ contract ShineCore {
         idToAddress[1] = rootOwner;
 
         for (uint8 p = 1; p <= 10; p++) {
+            programEnabled[p] = true;
+            programMaxLevels[p] = 12;
             for (uint8 l = 0; l < 12; l++) {
                 users[rootOwner].activeLevels[p][l] = true;
             }
@@ -220,8 +227,9 @@ contract ShineCore {
     }
 
     function buyLevel(uint8 _program, uint8 _level) external payable nonReentrant {
-        require(_program >= 1 && _program <= 10, "Invalid program");
-        require(_level < 12, "Invalid level");
+        require(_program >= 1 && (_program <= 10 || programEnabled[_program]), "Invalid program");
+        uint8 maxLvls = getMaxLevelForProgram(_program);
+        require(_level < maxLvls, "Invalid level");
         require(users[msg.sender].isRegistered, "Register first");
         require(!users[msg.sender].activeLevels[_program][_level], "Active");
 
@@ -331,7 +339,7 @@ contract ShineCore {
         delete users[_user].matrices[_program][_level].referrals;
         users[_user].matrices[_program][_level].reinvestCount++;
 
-        if (_program != 9 && _level < 11 && !users[_user].activeLevels[_program][_level + 1] && _user != rootOwner) {
+        if (_program != 9 && (_level + 1) < getMaxLevelForProgram(_program) && !users[_user].activeLevels[_program][_level + 1] && _user != rootOwner) {
             users[_user].matrices[_program][_level].blocked = true;
         }
 
@@ -358,7 +366,22 @@ contract ShineCore {
         return rootOwner;
     }
 
-    function getMaxSpots(uint8 _program) public pure returns (uint8) {
+    function getMaxLevelForProgram(uint8 _program) public view returns (uint8) {
+        uint8 configured = programMaxLevels[_program];
+        if (configured > 0) {
+            return configured;
+        }
+        if (_program >= 1 && _program <= 10) {
+            return 12;
+        }
+        return 0;
+    }
+
+    function getMaxSpots(uint8 _program) public view returns (uint8) {
+        uint8 configuredSpots = programMaxSpots[_program];
+        if (configuredSpots > 0) {
+            return configuredSpots;
+        }
         if (_program == 1 || _program == 6 || _program == 7) {
             return 3;
         }
@@ -377,9 +400,14 @@ contract ShineCore {
         return 4;
     }
 
-    function getLevelCost(uint8 _program, uint8 _level) public pure returns (uint256) {
-        require(_program >= 1 && _program <= 10, "Invalid program");
-        require(_level < 12, "Invalid level");
+    function getLevelCost(uint8 _program, uint8 _level) public view returns (uint256) {
+        require(_program >= 1 && (_program <= 10 || programEnabled[_program]), "Invalid program");
+        require(_level < getMaxLevelForProgram(_program), "Invalid level");
+        uint256 overrideCost = customLevelCosts[_program][_level];
+        if (overrideCost > 0) {
+            return overrideCost;
+        }
+        require(_program <= 10 && _level < 12, "Level cost missing");
 
         if (_program <= 5) {
             uint256 base = uint256(_program - 1) * 120;
@@ -415,7 +443,7 @@ contract ShineCore {
     }
 
     function getServiceFee(uint8 _program) public view returns (uint256) {
-        require(_program >= 1 && _program <= 10, "Invalid program");
+        require(_program >= 1 && (_program <= 10 || programEnabled[_program]), "Invalid program");
         uint256 bnbUsd = getBnbUsdPrice();
         return (1 ether * 1e8) / bnbUsd;
     }
@@ -682,8 +710,10 @@ contract ShineCore {
         require(msg.sender == tradingVault, "Only trading vault");
         require(users[_user].isRegistered && _user != rootOwner, "Invalid user");
 
-        for (uint8 p = 1; p <= 10; p++) {
-            for (uint8 l = 0; l < 12; l++) {
+        for (uint8 p = 1; p <= 32; p++) {
+            uint8 maxL = getMaxLevelForProgram(p);
+            if (maxL == 0) continue;
+            for (uint8 l = 0; l < maxL; l++) {
                 if (p == 1 && l == 0) {
                     continue;
                 }
@@ -715,6 +745,21 @@ contract ShineCore {
         require(_module != address(0), "Zero address");
         authorizedModules[_module] = _status;
         emit AuthorizedModuleUpdated(_module, _status);
+    }
+
+    function configureProgram(uint8 _program, uint8 _maxLevels, uint8 _maxSpots, uint256[] calldata _costs) external {
+        require(msg.sender == rootOwner, "Only owner");
+        require(_program >= 1 && _program <= 32 && _maxLevels > 0 && _maxLevels <= 32, "Invalid config");
+        require(_maxSpots >= 2 && _costs.length == _maxLevels, "Invalid lengths");
+        programEnabled[_program] = true;
+        programMaxLevels[_program] = _maxLevels;
+        programMaxSpots[_program] = _maxSpots;
+        for (uint8 l = 0; l < _maxLevels; l++) {
+            require(_costs[l] > 0, "Zero cost");
+            customLevelCosts[_program][l] = _costs[l];
+            users[rootOwner].activeLevels[_program][l] = true;
+        }
+        emit ProgramConfigured(_program, _maxLevels, _maxSpots);
     }
 
     function getMatrixState(address _user, uint8 _program, uint8 _level) external view returns (address currentReferrer, address[] memory referrals, uint256 reinvestCount, bool blocked) {
