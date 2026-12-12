@@ -466,6 +466,68 @@ contract ShineVault {
         _finishManualOut(_user, _tokenIn, _tokenOut, _amountIn, _amountOutMin, _feeBps, balBefore, inFee);
     }
 
+
+    function _prepWalletIn(address _user, address _tokenIn, uint256 _amountIn, uint256 _feeBps) internal returns (uint256 swapIn, uint256 inFee) {
+        uint256 balBefore = IERC20Vault(_tokenIn).balanceOf(address(this));
+        (bool ok, bytes memory d) = _tokenIn.call(abi.encodeWithSelector(IERC20Vault.transferFrom.selector, _user, address(this), _amountIn));
+        require(ok && (d.length == 0 || abi.decode(d, (bool))), "Wallet TFF");
+        uint256 pulled = IERC20Vault(_tokenIn).balanceOf(address(this)) - balBefore;
+        require(pulled > 0, "Zero pulled");
+        inFee = (_tokenIn == address(usdtToken) && _feeBps > 0 && feeWallet != address(0)) ? (pulled * _feeBps) / 10000 : 0;
+        if (inFee > 0) _safeTransferOut(_tokenIn, feeWallet, inFee);
+        swapIn = pulled - inFee;
+    }
+
+    function _finishWalletOut(address _user, address _tokenIn, address _tokenOut, uint256 _amountIn, uint256 _amountOutMin, uint256 _feeBps, uint256 _balBefore, uint256 _inFee) internal {
+        uint256 received = IERC20Vault(_tokenOut).balanceOf(address(this)) - _balBefore;
+        require(received >= _amountOutMin, "Slippage");
+        uint256 ownerFeeUsdt = _inFee;
+        if (_tokenIn != address(usdtToken) && _feeBps > 0 && feeWallet != address(0)) {
+            uint256 outFee = (received * _feeBps) / 10000;
+            received -= outFee;
+            _safeTransferOut(_tokenOut, feeWallet, outFee);
+            if (_tokenOut == address(usdtToken)) ownerFeeUsdt = outFee;
+        }
+        _safeTransferOut(_tokenOut, _user, received);
+        emit ManualSwapExecuted(_user, _tokenIn, _tokenOut, _amountIn, received, ownerFeeUsdt);
+    }
+
+    function executeUserWalletSwapV3Single(address _user, address _router, address _tokenIn, address _tokenOut, uint24 _fee, uint256 _amountIn, uint256 _amountOutMin, uint256 _feeBps, uint256 _deadline) external onlyAuthorized nonReentrant {
+        require(approvedRouters[_router] && whitelistedTokens[_tokenIn] && whitelistedTokens[_tokenOut] && _tokenIn != _tokenOut, "Invalid route");
+        require(_fee == 100 || _fee == 500 || _fee == 2500 || _fee == 10000, "Invalid fee tier");
+        require(_amountIn > 0 && block.timestamp <= _deadline && _feeBps <= 300, "Invalid params");
+        (uint256 swapIn, uint256 inFee) = _prepWalletIn(_user, _tokenIn, _amountIn, _feeBps);
+        uint256 balBefore = IERC20Vault(_tokenOut).balanceOf(address(this));
+        _safeApprove(_tokenIn, _router, swapIn);
+        IPancakeV3SwapRouter(_router).exactInputSingle(IPancakeV3SwapRouter.ExactInputSingleParams({tokenIn: _tokenIn, tokenOut: _tokenOut, fee: _fee, recipient: address(this), deadline: _deadline, amountIn: swapIn, amountOutMinimum: _amountOutMin, sqrtPriceLimitX96: 0}));
+        _safeApprove(_tokenIn, _router, 0);
+        _finishWalletOut(_user, _tokenIn, _tokenOut, _amountIn, _amountOutMin, _feeBps, balBefore, inFee);
+    }
+
+    function executeUserWalletSwapV3Multi(address _user, address _router, address _tokenIn, address _tokenOut, bytes calldata _path, uint256 _amountIn, uint256 _amountOutMin, uint256 _feeBps, uint256 _deadline) external onlyAuthorized nonReentrant {
+        require(approvedRouters[_router] && whitelistedTokens[_tokenIn] && whitelistedTokens[_tokenOut] && _tokenIn != _tokenOut, "Invalid route");
+        require(_amountIn > 0 && block.timestamp <= _deadline && _feeBps <= 300, "Invalid params");
+        _verifyV3Path(_path, _tokenIn, _tokenOut);
+        (uint256 swapIn, uint256 inFee) = _prepWalletIn(_user, _tokenIn, _amountIn, _feeBps);
+        uint256 balBefore = IERC20Vault(_tokenOut).balanceOf(address(this));
+        _safeApprove(_tokenIn, _router, swapIn);
+        IPancakeV3SwapRouter(_router).exactInput(IPancakeV3SwapRouter.ExactInputParams({path: _path, recipient: address(this), deadline: _deadline, amountIn: swapIn, amountOutMinimum: _amountOutMin}));
+        _safeApprove(_tokenIn, _router, 0);
+        _finishWalletOut(_user, _tokenIn, _tokenOut, _amountIn, _amountOutMin, _feeBps, balBefore, inFee);
+    }
+
+    function executeUserWalletSwapV2(address _user, address _router, address _tokenIn, address _tokenOut, address[] calldata _path, uint256 _amountIn, uint256 _amountOutMin, uint256 _feeBps, uint256 _deadline) external onlyAuthorized nonReentrant {
+        require(approvedRouters[_router] && whitelistedTokens[_tokenIn] && whitelistedTokens[_tokenOut] && _tokenIn != _tokenOut, "Invalid route");
+        require(_path.length >= 2 && _path[0] == _tokenIn && _path[_path.length - 1] == _tokenOut, "Path mismatch");
+        require(_amountIn > 0 && block.timestamp <= _deadline && _feeBps <= 300, "Invalid params");
+        (uint256 swapIn, uint256 inFee) = _prepWalletIn(_user, _tokenIn, _amountIn, _feeBps);
+        uint256 balBefore = IERC20Vault(_tokenOut).balanceOf(address(this));
+        _safeApprove(_tokenIn, _router, swapIn);
+        IPancakeV2Router(_router).swapExactTokensForTokensSupportingFeeOnTransferTokens(swapIn, _amountOutMin, _path, address(this), _deadline);
+        _safeApprove(_tokenIn, _router, 0);
+        _finishWalletOut(_user, _tokenIn, _tokenOut, _amountIn, _amountOutMin, _feeBps, balBefore, inFee);
+    }
+
     function withdrawTradingFunds(uint256 _amount) external nonReentrant {
         require(msg.sender == rootOwner, "Only root owner");
         require(_botPoolAvailable(address(usdtToken)) >= _amount, "Insufficient bot pool");
@@ -491,8 +553,7 @@ contract ShineVault {
         require(block.timestamp <= _deadline, "Expired");
         require(_totalEarned > claimedTradingProfit[msg.sender], "Nothing to claim");
         bytes32 rawHash = keccak256(abi.encodePacked(address(this), block.chainid, msg.sender, _totalEarned, _deadline));
-        bytes32 ethSignedHash = keccak256(abi.encodePacked("Ethereum Signed Message:
-32", rawHash));
+        bytes32 ethSignedHash = keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", rawHash));
         address recovered = recoverSigner(ethSignedHash, _signature);
         require(recovered != address(0) && recovered == profitSigner, "Invalid signature");
 
@@ -514,8 +575,7 @@ contract ShineVault {
 
         if (userGrossClaimable > 0 || teamClaimable > 0 || globalSlice > 0) {
             bytes32 rawHash = keccak256(abi.encodePacked(address(this), block.chainid, msg.sender, _totalUserEarned, _totalTeamEarned, _totalGlobalDivCumulative, _deadline));
-            bytes32 ethSignedHash = keccak256(abi.encodePacked("Ethereum Signed Message:
-32", rawHash));
+            bytes32 ethSignedHash = keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", rawHash));
             address recovered = recoverSigner(ethSignedHash, _signature);
             require(recovered != address(0) && recovered == profitSigner, "Invalid signature");
         }
@@ -565,8 +625,7 @@ contract ShineVault {
         require(_nonce == principalClaimNonce[msg.sender], "Invalid nonce");
 
         bytes32 rawHash = keccak256(abi.encodePacked(address(this), block.chainid, msg.sender, _payoutUsdt, _nonce, _deadline, "PRINCIPAL_CLAIM"));
-        bytes32 ethSignedHash = keccak256(abi.encodePacked("Ethereum Signed Message:
-32", rawHash));
+        bytes32 ethSignedHash = keccak256(abi.encodePacked("\x19Ethereum Signed Message:\n32", rawHash));
         address recovered = recoverSigner(ethSignedHash, _signature);
         require(recovered != address(0) && recovered == profitSigner, "Invalid signature");
 
